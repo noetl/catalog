@@ -155,6 +155,22 @@ pub fn reverse_key(attribute_name: &str) -> String {
     format!("{REVERSE_KEY_PREFIX}{attribute_name}")
 }
 
+/// The attribute name a **reverse-index** row concerns, recovered from its key.
+///
+/// `None` for a forward (`Set`/`Unset`) row — use [`AttributeOpKind::name`] there.
+/// This lives here rather than on the moved op type because undoing
+/// [`REVERSE_KEY_PREFIX`] is knowledge of this crate's key layout.
+pub fn reverse_row_attribute_name(op: &AttributeOpKind) -> Option<&str> {
+    match op {
+        AttributeOpKind::Reverse { index, .. } => Some(
+            index
+                .strip_prefix(REVERSE_KEY_PREFIX)
+                .unwrap_or(index.as_str()),
+        ),
+        _ => None,
+    }
+}
+
 /// A forward entity row's path must not intrude on either synthetic key space.
 ///
 /// Checks BOTH sentinels, not just this dataset's: a single `\u{1}` prefix test
@@ -369,22 +385,24 @@ mod tests {
         }
     }
 
-    /// The moved `AttributeOpKind::name` undoes this crate's reverse-key prefix with a
-    /// copy of it held in `catalog_model::ops`. Pin the copy to the layout, so a change
-    /// to the prefix here cannot silently make every reverse row's name wrong.
+    /// A reverse row's attribute name is recovered by undoing this crate's key prefix,
+    /// and only here: the storage-neutral op type carries no copy of the layout.
     #[test]
-    fn the_model_side_reverse_sentinel_matches_the_storage_layout() {
-        assert_eq!(
-            catalog_model::ops::REVERSE_INDEX_SENTINEL,
-            REVERSE_KEY_PREFIX,
-            "catalog_model::ops::REVERSE_INDEX_SENTINEL drifted from REVERSE_KEY_PREFIX"
-        );
+    fn a_reverse_rows_attribute_name_is_recovered_from_its_key() {
         let row = AttributeOpKind::Reverse {
             index: reverse_key("uses_credential.adiona_actor"),
             path: "a/b".into(),
             live: true,
         };
-        assert_eq!(row.name(), "uses_credential.adiona_actor");
+        assert_eq!(
+            reverse_row_attribute_name(&row),
+            Some("uses_credential.adiona_actor")
+        );
+        let forward = AttributeOpKind::Unset {
+            name: "x".into(),
+            lang: None,
+        };
+        assert_eq!(reverse_row_attribute_name(&forward), None);
     }
 
     #[test]

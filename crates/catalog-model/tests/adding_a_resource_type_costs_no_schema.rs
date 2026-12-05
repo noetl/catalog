@@ -134,7 +134,7 @@ fn a_brand_new_resource_type_needs_no_new_storage_shape() {
         .map(|(_, text)| {
             text.lines()
                 .filter(|l| !l.trim_start().starts_with("//"))
-                .filter(|l| l.contains("impl Dataset for") || l.contains("impl ehdb_l0::Dataset"))
+                .filter(|l| l.contains("impl") && l.contains("Dataset for"))
                 .count()
         })
         .sum();

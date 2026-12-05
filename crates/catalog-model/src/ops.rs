@@ -15,15 +15,6 @@
 use crate::{Attribute, Entity, EntityRef, Relation, ResourceType};
 use serde::{Deserialize, Serialize};
 
-/// The sentinel a **reverse-index** attribute row's `index` begins with, so
-/// [`AttributeOpKind::name`] can recover the attribute name from it.
-///
-/// ⚠ The storage layout itself is owned by `catalog_store::datasets` —
-/// `REVERSE_KEY_PREFIX` and `reverse_key()` there are what build the key. This copy
-/// exists only because the pure helper needs to undo that prefix, and a unit test in
-/// `catalog-store` pins the two as equal so they cannot drift.
-pub const REVERSE_INDEX_SENTINEL: &str = "\u{1}attr/";
-
 // ---------------------------------------------------------------------------
 // c1 — entities
 // ---------------------------------------------------------------------------
@@ -132,14 +123,18 @@ pub enum AttributeOpKind {
 
 impl AttributeOpKind {
     /// The attribute name this op concerns — the fold's grouping key.
+    ///
+    /// ⚠ For a [`Self::Reverse`] row this is the row's `index` **verbatim**: the
+    /// attribute name is encoded in that key by the backend's storage layout, which
+    /// this storage-neutral crate deliberately does not know. A backend recovers the
+    /// bare name with its own helper (for EHDB,
+    /// `catalog_store::datasets::reverse_row_attribute_name`). Reverse rows are never
+    /// folded — readers drop them before [`Self::fold_key`] is used.
     pub fn name(&self) -> &str {
         match self {
             Self::Set(a) => &a.name,
             Self::Unset { name, .. } => name,
-            // The reverse row's name lives in its key, after the sentinel.
-            Self::Reverse { index, .. } => index
-                .strip_prefix(REVERSE_INDEX_SENTINEL)
-                .unwrap_or(index.as_str()),
+            Self::Reverse { index, .. } => index,
         }
     }
 
@@ -269,14 +264,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reverse_rows_name_is_recovered_from_its_index() {
+    fn a_reverse_rows_name_is_its_backend_index_verbatim() {
         let op = AttributeOpKind::Reverse {
-            index: format!("{REVERSE_INDEX_SENTINEL}uses_tool.postgres"),
+            index: "some-backend-key".into(),
             path: "a/b".into(),
             live: true,
         };
-        assert_eq!(op.name(), "uses_tool.postgres");
-        assert_eq!(op.fold_key(), ("uses_tool.postgres".to_string(), None));
+        assert_eq!(op.name(), "some-backend-key");
+        assert_eq!(op.lang(), None);
         assert!(op.is_reverse());
     }
 }
