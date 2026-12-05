@@ -7,6 +7,40 @@
 //!
 //! See [`design/catalog-model.md`][spec] for the whole design.
 //!
+//! # Using it as a library
+//!
+//! This is the README's "Using catalog as a library" example, kept here so it is
+//! compiled and run by `cargo test` — a README snippet nobody compiles drifts.
+//!
+//! ```
+//! use catalog_model::{Entity, ResourceType};
+//! use catalog_store::{CatalogStore, StoreConfig};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let dir = tempfile::tempdir()?;
+//! # let root = dir.path().join("catalog-data");
+//! // Four EHDB datasets (c1..c4) are created under this directory.
+//! let mut store = CatalogStore::open(&StoreConfig::new(&root))?;
+//!
+//! // A type is data, not schema: (name, executable, catalogued).
+//! store.declare_type(ResourceType::new("playbook", true, true))?;
+//!
+//! store.register(Entity {
+//!     resource_type: "playbook".into(),
+//!     path: "examples/hello".into(),
+//!     version: 1,
+//!     entity_id: 1,
+//!     content: None,
+//!     content_sha256: "0".repeat(64),
+//!     archived_at: None,
+//! })?;
+//!
+//! assert_eq!(store.resources_of_type("playbook")?, vec!["examples/hello"]);
+//! assert_eq!(store.latest("examples/hello")?.map(|e| e.version), Some(1));
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! [spec]: https://github.com/noetl/catalog/blob/main/design/catalog-model.md
 
 #![forbid(unsafe_code)]

@@ -133,6 +133,58 @@ returned `1 of 49`, `0 of 48`, `1 of 53` and `1 of 40` before they were keyed co
 answers that looked successful. The `0 of 48` reported *"nobody uses this credential"*
 while 48 objects did.
 
+## Using catalog as a library
+
+The service's interface is `/api/catalog/*`; the crates are also usable directly — to
+share the model's types, or to embed a store. Pick the narrowest one:
+
+| crate | what it is | depends on EHDB? |
+| :-- | :-- | :-- |
+| `catalog-model` | the types: `Entity`, `ResourceType`, `Attribute`, `Relation`, noetl's six types | **no** |
+| `catalog-extract` | reads a playbook source for the references and facts it declares | **no** |
+| `catalog-store` | `CatalogStore`: the four EHDB datasets, folds and reverse indexes | yes |
+| `catalog-ingest` | walks a directory or git ref and registers what it finds | yes (via store) |
+| `catalog-api` | the `/api/catalog/*` router and `catalog-server` binary | yes (via store) |
+
+Nothing is published to crates.io; depend on the repo by git, pinned to a tag or rev:
+
+```toml
+[dependencies]
+catalog-model = { git = "https://github.com/noetl/catalog", tag = "vX.Y.Z" }  # or rev = "<sha>"
+```
+
+⚠ **A crate that EHDB itself might depend on must depend only on `catalog-model`**
+(and, if it needs extraction, `catalog-extract`). `catalog-store` depends on EHDB, so
+pulling it in from there would be a dependency cycle. CI enforces that `catalog-model`'s
+normal dependency tree contains no `ehdb` crate.
+
+Opening a store and registering an object (this exact code is a doctest in
+`crates/catalog-store/src/lib.rs`, so it compiles against the current API):
+
+```rust
+use catalog_model::{Entity, ResourceType};
+use catalog_store::{CatalogStore, StoreConfig};
+
+// Four EHDB datasets (c1..c4) are created under this directory.
+let mut store = CatalogStore::open(&StoreConfig::new(&root))?;
+
+// A type is data, not schema: (name, executable, catalogued).
+store.declare_type(ResourceType::new("playbook", true, true))?;
+
+store.register(Entity {
+    resource_type: "playbook".into(),
+    path: "examples/hello".into(),
+    version: 1,
+    entity_id: 1,
+    content: None,
+    content_sha256: "0".repeat(64),
+    archived_at: None,
+})?;
+
+assert_eq!(store.resources_of_type("playbook")?, vec!["examples/hello"]);
+assert_eq!(store.latest("examples/hello")?.map(|e| e.version), Some(1));
+```
+
 ## Four datasets, and that number does not move
 
 `c1` entities · `c2` relations · `c3` attributes · `c4` types. **AC3 asserts the
