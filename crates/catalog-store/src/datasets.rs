@@ -17,10 +17,20 @@
 //! The partition key differs. Entity and attribute reads are by `path`; relation
 //! reads are by edge endpoint. One log keyed by `path` would make "what references
 //! X" a full scan.
+//!
+//! # What lives here, and what does not
+//!
+//! The **record types** (`EntityOp`, `AttributeOp`, `RelationOp`, `TypeOp` and their
+//! kinds) are storage-neutral and live in `catalog_model::ops`; they are re-exported
+//! here so existing imports keep compiling. What stays is the EHDB-specific half: the
+//! `Dataset` impls, the dataset names, and the synthetic key layout (prefixes and the
+//! functions that build keys from them).
 
-use catalog_model::{Attribute, Entity, EntityRef, Relation, ResourceType};
 use ehdb_l0::{shard_for_execution, Dataset};
-use serde::{Deserialize, Serialize};
+
+pub use catalog_model::ops::{
+    AttributeOp, AttributeOpKind, EntityOp, EntityOpKind, RelationOp, RelationOpKind, TypeOp,
+};
 
 pub const DATASET_C1_ENTITY: &str = "c1_catalog_entity";
 pub const DATASET_C2_RELATION: &str = "c2_catalog_relation";
@@ -30,63 +40,6 @@ pub const DATASET_C4_TYPE: &str = "c4_catalog_type";
 // ---------------------------------------------------------------------------
 // c1 — entities
 // ---------------------------------------------------------------------------
-
-/// What happened to one catalogued entity.
-///
-/// The three variants are the event vocabulary the shadow catalog log in
-/// `noetl/server` already writes — `catalog.registered` / `.archived` /
-/// `.restored`. Inherited deliberately rather than reinvented.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum EntityOpKind {
-    Registered(Box<Entity>),
-    /// Epoch micros UTC.
-    Archived {
-        at: i64,
-    },
-    Restored,
-    /// A **type-index** row: "a resource of the type named by `index` lives at
-    /// `path`".
-    ///
-    /// Written alongside every register/archive/restore, so `list --type playbook`
-    /// is one indexed read. Before this, listing was impossible: the CLI's `list`
-    /// printed "a full path listing needs an index this store does not yet keep".
-    ///
-    /// ⚠ This is what makes the generalized model's central claim checkable. AC3
-    /// says adding a resource type must not add a dataset; "list every resource of
-    /// type X" is the query that would otherwise force one.
-    ///
-    /// ⚠⚠ Many paths share one type key — at the catalog's expected size, ~1,600
-    /// under `playbook` alone. Same `.last()` hazard as the c3 reverse index, where
-    /// it measured 1 of 49.
-    TypeIndex {
-        index: String,
-        path: String,
-        /// `false` is a tombstone, written on archive so an archived resource leaves
-        /// the listing. Without it the listing would only grow.
-        live: bool,
-    },
-}
-
-impl EntityOpKind {
-    /// Whether this is a type-index row.
-    pub fn is_type_index(&self) -> bool {
-        matches!(self, Self::TypeIndex { .. })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EntityOp {
-    pub op_seq: u64,
-    /// Index + partition dimension.
-    pub path: String,
-    /// ⚠ Load-bearing for the fold: one `path` carries **many versions**, so the
-    /// index key does NOT uniquely identify the thing being folded. See
-    /// [`crate::fold_latest_by`].
-    pub version: u32,
-    pub op: EntityOpKind,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct EntityDataset;
@@ -202,132 +155,58 @@ pub fn reverse_key(attribute_name: &str) -> String {
     format!("{REVERSE_KEY_PREFIX}{attribute_name}")
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum AttributeOpKind {
-    Set(Box<Attribute>),
-    Unset {
-        name: String,
-        /// Which translation to remove. `None` unsets the language-neutral value.
-        ///
-        /// ⚠ Required: without it, unsetting `category_name` could only mean "remove
-        /// every language", and removing one translation would be impossible.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lang: Option<String>,
-    },
-    /// A **reverse-index** row: "the attribute named by `index` is live on `path`".
-    ///
-    /// Written alongside every forward `Set`, so that "every resource carrying
-    /// attribute X" is one indexed read instead of a scan over every path. The
-    /// motivating query is `uses_credential.<alias>` — rotating a keychain alias
-    /// means knowing which resources break, and the forward index (keyed by `path`)
-    /// cannot answer it.
-    ///
-    /// ⚠ `index` is stored rather than computed because [`Dataset::index_key`]
-    /// returns a borrowed `&str`; there is nowhere to borrow a freshly-formatted
-    /// key from.
-    ///
-    /// ⚠⚠ MANY paths share one reverse key. That makes this the dataset's worst
-    /// case for the `.last()` idiom: a naive reverse read returns **one** resource
-    /// out of however many carry the attribute — a *partial* answer that looks like
-    /// a successful one. Measured on the real corpus before the fix: **1 of 49**.
-    /// See [`crate::fold_latest_by`].
-    Reverse {
-        index: String,
-        path: String,
-        /// `true` mirrors a `Set`, `false` mirrors an `Unset`. A tombstone is
-        /// required: without it, unsetting an attribute would leave the resource
-        /// in the reverse answer forever, and the reverse index would only ever
-        /// grow.
-        live: bool,
-    },
-}
-
-impl AttributeOpKind {
-    /// The attribute name this op concerns — the fold's grouping key.
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Set(a) => &a.name,
-            Self::Unset { name, .. } => name,
-            // The reverse row's name lives in its key, after the sentinel.
-            Self::Reverse { index, .. } => index
+/// The attribute name a **reverse-index** row concerns, recovered from its key.
+///
+/// `None` for a forward (`Set`/`Unset`) row — use [`AttributeOpKind::name`] there.
+/// This lives here rather than on the moved op type because undoing
+/// [`REVERSE_KEY_PREFIX`] is knowledge of this crate's key layout.
+pub fn reverse_row_attribute_name(op: &AttributeOpKind) -> Option<&str> {
+    match op {
+        AttributeOpKind::Reverse { index, .. } => Some(
+            index
                 .strip_prefix(REVERSE_KEY_PREFIX)
                 .unwrap_or(index.as_str()),
-        }
-    }
-
-    /// The language this op concerns, if any.
-    pub fn lang(&self) -> Option<&str> {
-        match self {
-            Self::Set(a) => a.lang.as_deref(),
-            Self::Unset { lang, .. } => lang.as_deref(),
-            Self::Reverse { .. } => None,
-        }
-    }
-
-    /// The fold identity: `(name, lang)`.
-    ///
-    /// ⚠⚠ **Not just the name.** `category_name` in `en` and `de` are two values of one
-    /// attribute; folding on the name alone makes the second silently overwrite the
-    /// first. Measured before this was keyed correctly: **1 translation where 3 were
-    /// written**.
-    pub fn fold_key(&self) -> (String, Option<String>) {
-        (self.name().to_string(), self.lang().map(str::to_string))
-    }
-
-    /// Whether this is a reverse-index row.
-    pub fn is_reverse(&self) -> bool {
-        matches!(self, Self::Reverse { .. })
+        ),
+        _ => None,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AttributeOp {
-    pub op_seq: u64,
-    /// The resource path. Also the index + partition dimension for a **forward**
-    /// row; for a reverse row the key is in [`AttributeOpKind::Reverse::index`] and
-    /// this field is the *answer* the reverse query returns.
-    pub path: String,
-    pub op: AttributeOpKind,
-}
-
-impl EntityOp {
-    /// A forward row's path must not intrude on either synthetic key space.
-    ///
-    /// Checks BOTH sentinels, not just this dataset's: a single `\u{1}` prefix test
-    /// would be laxer, and naming both makes the error say which space was hit.
-    pub fn assert_forward_path_is_not_a_synthetic_key(path: &str) -> Result<(), String> {
-        for (prefix, what) in [
-            (TYPE_KEY_PREFIX, "type-index"),
-            (REVERSE_KEY_PREFIX, "reverse-index"),
-        ] {
-            if path.starts_with(prefix) {
-                return Err(format!(
-                    "resource path {path:?} begins with the {what} sentinel; it would \
-                     collide with a synthetic key space and silently answer index queries"
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl AttributeOp {
-    /// A forward row's path must not intrude on the reverse key space.
-    ///
-    /// Returns an error rather than panicking, because the path comes from a
-    /// document's `metadata.path` — untrusted input, not a programming mistake.
-    pub fn assert_forward_path_is_not_a_reverse_key(path: &str) -> Result<(), String> {
-        if path.starts_with(REVERSE_KEY_PREFIX) {
+/// A forward entity row's path must not intrude on either synthetic key space.
+///
+/// Checks BOTH sentinels, not just this dataset's: a single `\u{1}` prefix test
+/// would be laxer, and naming both makes the error say which space was hit.
+///
+/// A free function rather than a method on [`EntityOp`] since the op types moved to
+/// `catalog_model::ops`: the guard is about this crate's key layout, so it stays
+/// with the prefixes it checks.
+pub fn assert_forward_path_is_not_a_synthetic_key(path: &str) -> Result<(), String> {
+    for (prefix, what) in [
+        (TYPE_KEY_PREFIX, "type-index"),
+        (REVERSE_KEY_PREFIX, "reverse-index"),
+    ] {
+        if path.starts_with(prefix) {
             return Err(format!(
-                "resource path {path:?} begins with the reverse-index sentinel; it \
-                 would collide with the reverse key space and silently answer \
-                 reverse queries"
+                "resource path {path:?} begins with the {what} sentinel; it would \
+                 collide with a synthetic key space and silently answer index queries"
             ));
         }
-        Ok(())
     }
+    Ok(())
+}
+
+/// A forward attribute row's path must not intrude on the reverse key space.
+///
+/// Returns an error rather than panicking, because the path comes from a
+/// document's `metadata.path` — untrusted input, not a programming mistake.
+pub fn assert_forward_path_is_not_a_reverse_key(path: &str) -> Result<(), String> {
+    if path.starts_with(REVERSE_KEY_PREFIX) {
+        return Err(format!(
+            "resource path {path:?} begins with the reverse-index sentinel; it \
+             would collide with the reverse key space and silently answer \
+             reverse queries"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -359,7 +238,7 @@ impl Dataset for AttributeDataset {
     /// ⚠ A forward path starting with [`REVERSE_KEY_PREFIX`] would land in the
     /// reverse key space and answer reverse queries. It cannot happen — the prefix
     /// is a control character — but "cannot happen" is how silent corruption gets
-    /// in, so [`AttributeOp::assert_forward_path_is_not_a_reverse_key`] is called on
+    /// in, so [`assert_forward_path_is_not_a_reverse_key`] is called on
     /// every forward write.
     fn index_key(r: &AttributeOp) -> &str {
         match &r.op {
@@ -393,74 +272,6 @@ impl Dataset for AttributeDataset {
 // ---------------------------------------------------------------------------
 // c2 — relations
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum RelationOpKind {
-    Asserted(Box<Relation>),
-    Retracted {
-        to: Box<EntityRef>,
-        kind: String,
-    },
-    /// A **reverse-edge** row: "something at `from_path` points at the target named
-    /// by `index`".
-    ///
-    /// ⚠ The edge identity here is `(from_path, kind)` — the *source* varies under one
-    /// reverse key, where the forward fold varies the target. Folding this per
-    /// `edge_key()` would be wrong: every caller of one target shares the same
-    /// `(to_path, to_version, kind)`, so they would collapse to one.
-    ReverseEdge {
-        index: String,
-        from_path: String,
-        kind: String,
-        /// `false` is a retraction tombstone, so a removed edge leaves the caller
-        /// list instead of accumulating forever.
-        live: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RelationOp {
-    pub op_seq: u64,
-    /// Index + partition dimension: the edge's **source** path.
-    pub from_path: String,
-    pub op: RelationOpKind,
-}
-
-impl RelationOp {
-    /// The edge identity this op concerns — the fold's grouping key.
-    ///
-    /// `(to_path, to_version, kind)`. The target's pinnedness is part of the
-    /// identity: an unpinned edge to `a/b` and a pinned edge to `a/b@3` are
-    /// different claims, so retracting one must not retract the other.
-    pub fn edge_key(&self) -> (String, Option<u32>, String) {
-        match &self.op {
-            RelationOpKind::Asserted(r) => (
-                r.to_entity.path.clone(),
-                r.to_entity.version,
-                // ⚠⚠ The kind LABEL, never `format!("{:?}", kind)`. `References`
-                // carries a `ForeignKey`, so the Debug rendering would put the
-                // payload into the edge identity — and then one foreign key
-                // re-asserted with corrected metadata becomes a SECOND edge, while a
-                // retraction naming it matches nothing. Measured before this fix:
-                // 1 FK -> 2 edges, and an unremovable stale edge.
-                r.kind.discriminant().to_string(),
-            ),
-            RelationOpKind::Retracted { to, kind } => (to.path.clone(), to.version, kind.clone()),
-            // A reverse row keyed by its own identity, so it can never collapse a
-            // forward entry if the two key spaces ever met.
-            RelationOpKind::ReverseEdge {
-                from_path, kind, ..
-            } => (from_path.clone(), None, kind.clone()),
-        }
-    }
-
-    /// Whether this is a reverse-edge row.
-    pub fn is_reverse_edge(&self) -> bool {
-        matches!(self.op, RelationOpKind::ReverseEdge { .. })
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RelationDataset;
@@ -508,15 +319,6 @@ impl Dataset for RelationDataset {
 // ---------------------------------------------------------------------------
 // c4 — resource types
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TypeOp {
-    pub op_seq: u64,
-    /// Index + partition dimension. Lowercase, like the type's own name.
-    pub name: String,
-    pub declared: ResourceType,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct TypeDataset;
@@ -583,9 +385,29 @@ mod tests {
         }
     }
 
+    /// A reverse row's attribute name is recovered by undoing this crate's key prefix,
+    /// and only here: the storage-neutral op type carries no copy of the layout.
+    #[test]
+    fn a_reverse_rows_attribute_name_is_recovered_from_its_key() {
+        let row = AttributeOpKind::Reverse {
+            index: reverse_key("uses_credential.adiona_actor"),
+            path: "a/b".into(),
+            live: true,
+        };
+        assert_eq!(
+            reverse_row_attribute_name(&row),
+            Some("uses_credential.adiona_actor")
+        );
+        let forward = AttributeOpKind::Unset {
+            name: "x".into(),
+            lang: None,
+        };
+        assert_eq!(reverse_row_attribute_name(&forward), None);
+    }
+
     #[test]
     fn an_edge_key_distinguishes_a_pinned_target_from_an_unpinned_one() {
-        use catalog_model::{Provenance, RelationKind};
+        use catalog_model::{EntityRef, Provenance, Relation, RelationKind};
         let from = EntityRef::pinned("playbook", "parent", 1);
         let unpinned = RelationOp {
             op_seq: 1,

@@ -33,8 +33,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use catalog_model::Entity;
-use catalog_store::CatalogStore;
+use catalog_model::{CatalogRepository, Entity};
 
 /// Why one document was not registered.
 ///
@@ -228,8 +227,11 @@ fn collect_dir(dir: &Path, out: &mut Vec<SourceDoc>) -> std::io::Result<()> {
 /// `version` is taken from the document when it carries one and defaults to 1 otherwise —
 /// matching `noetl/server`, which re-versions on each `catalog load` rather than trusting
 /// the document.
-pub fn ingest(
-    store: &mut CatalogStore,
+///
+/// Generic over the [`CatalogRepository`] (`?Sized`, so the API can pass the
+/// `dyn CatalogRepository` behind its mutex and the CLI a concrete `CatalogStore`).
+pub fn ingest<S: CatalogRepository + ?Sized>(
+    store: &mut S,
     source: &Source,
     subpath: &str,
     at: i64,
