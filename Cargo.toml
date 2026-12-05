@@ -29,8 +29,13 @@ thiserror = "2"
 # records that as a real incident.
 # ⚠ NOT `ehdb-reference` — that is the older parallel lineage, is not what the
 # server links, and its election/fencing self-describe as non-authoritative.
-ehdb-l0 = { git = "https://github.com/noetl/ehdb", tag = "v0.4.5" }
-ehdb-core = { git = "https://github.com/noetl/ehdb", tag = "v0.4.5" }
+# v0.15.1 is the EHDB tag noetl/server and noetl/worker pin `ehdb-core` /
+# `ehdb-l0` at; the catalog tracks the same tag so all three link one EHDB.
+# The `ehdb-l0` on-disk FORMAT_VERSION is 1 at both v0.4.5 (the previous pin)
+# and v0.15.1, so stores written under v0.4.5 reopen unchanged — the
+# catalog-store reopen/durability tests are the evidence.
+ehdb-l0 = { git = "https://github.com/noetl/ehdb", tag = "v0.15.1" }
+ehdb-core = { git = "https://github.com/noetl/ehdb", tag = "v0.15.1" }
 catalog-extract = { path = "crates/catalog-extract" }
 catalog-model = { path = "crates/catalog-model" }
 catalog-store = { path = "crates/catalog-store" }
