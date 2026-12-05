@@ -17,8 +17,10 @@
 //! use catalog_store::{CatalogStore, StoreConfig};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! # let dir = tempfile::tempdir()?;
-//! # let root = dir.path().join("catalog-data");
+//! // Any directory you own; a fresh temp dir here (needs the `tempfile` crate).
+//! let dir = tempfile::tempdir()?;
+//! let root = dir.path().join("catalog-data");
+//!
 //! // Four EHDB datasets (c1..c4) are created under this directory.
 //! let mut store = CatalogStore::open(&StoreConfig::new(&root))?;
 //!

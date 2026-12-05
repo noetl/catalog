@@ -153,17 +153,22 @@ Nothing is published to crates.io; depend on the repo by git, pinned to a tag or
 catalog-model = { git = "https://github.com/noetl/catalog", tag = "vX.Y.Z" }  # or rev = "<sha>"
 ```
 
-⚠ **A crate that EHDB itself might depend on must depend only on `catalog-model`**
-(and, if it needs extraction, `catalog-extract`). `catalog-store` depends on EHDB, so
-pulling it in from there would be a dependency cycle. CI enforces that `catalog-model`'s
+⚠ **A crate that EHDB itself might depend on must depend only on `catalog-model`.**
+`catalog-store` depends on EHDB, so pulling it (or anything above it) in from there
+would be a dependency cycle. CI enforces that `catalog-model`'s
 normal dependency tree contains no `ehdb` crate.
 
-Opening a store and registering an object (this exact code is a doctest in
-`crates/catalog-store/src/lib.rs`, so it compiles against the current API):
+Opening a store and registering an object (this exact code, wrapped in a `main` returning
+`Result`, is a doctest in `crates/catalog-store/src/lib.rs`, so it compiles and runs
+against the current API):
 
 ```rust
 use catalog_model::{Entity, ResourceType};
 use catalog_store::{CatalogStore, StoreConfig};
+
+// Any directory you own; a fresh temp dir here (needs the `tempfile` crate).
+let dir = tempfile::tempdir()?;
+let root = dir.path().join("catalog-data");
 
 // Four EHDB datasets (c1..c4) are created under this directory.
 let mut store = CatalogStore::open(&StoreConfig::new(&root))?;
