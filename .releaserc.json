@@ -1,6 +1,5 @@
 {
   "branches": ["main"],
-  "ci": false,
   "plugins": [
     ["@semantic-release/commit-analyzer", { "preset": "conventionalcommits" }],
     ["@semantic-release/release-notes-generator", { "preset": "conventionalcommits" }],
