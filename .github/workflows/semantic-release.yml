@@ -1,8 +1,16 @@
 name: "Semantic Release ⚙️"
 
-# semantic-release owns the version. Never hand-edit Cargo.toml's version and never push
-# a release tag by hand — `agents/rules/release-versioning.md` in noetl/ai-meta records
-# the regression that produced.
+# semantic-release owns the version. Never hand-edit Cargo.toml's version; let this
+# workflow create release tags — `agents/rules/release-versioning.md` in noetl/ai-meta
+# records the regression that hand-managed versions produced.
+#
+# What this workflow does on every push to `main`:
+#   1. semantic-release analyses the commits since the last `v*` tag, and if they warrant
+#      a release it pushes the tag `v<version>` and creates a GitHub Release whose body is
+#      the generated release notes. It NEVER commits or pushes to `main` (no CHANGELOG.md,
+#      no version bump commit); see the warning on the semantic-release step below.
+#   2. If a release was published, it dispatches release.yml (release-catalog) on that tag
+#      to build and publish the image.
 #
 # ⚠ `chore:` and `docs:` release NOTHING, silently. A change that must reach a cluster
 # needs `fix:` or `feat:`.
@@ -13,10 +21,10 @@ on:
       - main
 
 permissions:
-  contents: write
-  actions: write
-  issues: write
-  pull-requests: write
+  contents: write       # push the v* tag and create the GitHub Release
+  actions: write        # dispatch release.yml
+  issues: write         # @semantic-release/github success comments on resolved issues
+  pull-requests: write  # @semantic-release/github success comments on released PRs
 
 jobs:
   release:
@@ -27,23 +35,23 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # ⚠⚠ NO @semantic-release/git PLUGIN, deliberately.
+      # ⚠⚠ NO @semantic-release/git AND NO @semantic-release/changelog PLUGIN, deliberately.
       #
-      # My first version of this file used it to commit a CHANGELOG back to `main`, and
-      # the first release failed outright:
+      # An earlier version used them to commit CHANGELOG.md back to `main`, and the first
+      # release failed outright:
       #
       #   remote: error: GH006: Protected branch update failed for refs/heads/main.
       #   remote: - Required status check "rust" is expected.
       #
-      # The bot's commit is `[skip ci]`, so the required check never RUNS on it and stays
-      # "expected" forever — that push can never be accepted. noetl/server's release.yml
-      # already carries this exact warning (noetl/ai-meta#330) and I reproduced the bug
-      # anyway. Pushing is also the thing that made a manual Cargo.toml bump look
-      # mandatory, which is the 2026-08-03 version regression.
+      # The bot's commit was `[skip ci]`, so the required `rust` check never RUNS on it and
+      # stays "expected" forever — that push can never be accepted.
       #
-      # So the bot tags and creates a GitHub Release and NEVER writes to `main`.
-      # Cargo.toml's version is a FLOOR that lags by design; ci/stamp-version.sh re-stamps
-      # at build time from the tag, which is the authority.
+      # So the bot only tags and creates a GitHub Release (the release notes live there),
+      # and NEVER writes to `main`. Cargo.toml's version is a FLOOR that lags by design;
+      # ci/stamp-version.sh re-stamps it at build time from the tag, which is the authority.
+      #
+      # The conventionalcommits preset used in .releaserc.json is not bundled with
+      # semantic-release, so it is installed here (pinned).
       - uses: cycjimmy/semantic-release-action@v4
         id: semantic
         with:
@@ -55,33 +63,43 @@ jobs:
       # green and silent, and `chore:`-only merges therefore look released when nothing
       # was tagged — the trap named in release-versioning.md.
       - name: Say whether anything was released
+        env:
+          PUBLISHED: ${{ steps.semantic.outputs.new_release_published }}
+          VERSION: ${{ steps.semantic.outputs.new_release_version }}
         run: |
-          if [ "${{ steps.semantic.outputs.new_release_published }}" = "true" ]; then
-            echo "released ${{ steps.semantic.outputs.new_release_version }}"
+          if [ "$PUBLISHED" = "true" ]; then
+            echo "released $VERSION"
           else
             echo "NO release was produced from these commits — the image was NOT rebuilt."
             echo "If this change needs to reach a cluster, it needs a fix:/feat: subject."
           fi
 
       # ⚠⚠ A tag created with GITHUB_TOKEN does NOT trigger workflows — GitHub blocks that
-      # to prevent recursion. `release-catalog` is declared `on: push: tags: ['v*']` and
-      # would therefore NEVER fire for a bot-pushed tag: the version gets tagged, the
-      # GitHub Release is created, every run is green, and NO IMAGE IS BUILT.
-      # noetl-server 2.0.0 was tagged and never published for exactly this reason.
+      # to prevent recursion. release.yml (`release-catalog`) is declared
+      # `on: push: tags: ['v*']` and would therefore NEVER fire for the tag semantic-release
+      # just pushed: the version gets tagged, the GitHub Release is created, every run is
+      # green, and NO IMAGE IS BUILT. `workflow_dispatch` via GITHUB_TOKEN is the documented
+      # exception, so dispatch it explicitly.
+      #
+      # `--ref v<version>`: release.yml checks out `github.ref`, so dispatching on the tag
+      # builds exactly the commit that was tagged, not whatever `main` has moved to since.
       - name: Trigger release-catalog
         if: ${{ steps.semantic.outputs.new_release_published == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.semantic.outputs.new_release_version }}
         shell: bash
         run: |
           set -euo pipefail
           # The version comes from semantic-release, never from Cargo.toml: the bot does
-          # not push its bump, so Cargo.toml is a stale floor here and reading it would
+          # not push a bump, so Cargo.toml is a stale floor here and reading it would
           # dispatch a release for the PREVIOUS version — and look entirely successful.
-          VERSION="${{ steps.semantic.outputs.new_release_version }}"
-          if [ -z "$VERSION" ]; then
+          if [ -z "${VERSION:-}" ]; then
             echo "no new_release_version from semantic-release; refusing to guess" >&2
             exit 1
           fi
-          gh workflow run release.yml --ref main -f version="$VERSION"
-          echo "dispatched release-catalog for $VERSION"
+          gh workflow run release.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "v${VERSION}" \
+            -f version="$VERSION"
+          echo "dispatched release-catalog for v${VERSION}"
