@@ -57,6 +57,23 @@ jobs:
       - name: Source hygiene (every .rs on disk is git-tracked)
         run: cargo test -p catalog-model --test workspace_target_hygiene -- --nocapture
 
+      # catalog-model is the storage-neutral crate other repos may depend on —
+      # including ones EHDB itself might depend on. catalog-store depends on EHDB,
+      # so an EHDB edge in catalog-model would make that a dependency cycle. Nothing
+      # in the compiler stops the edge from creeping in; this step does. The tree is
+      # printed first so a pass shows what it examined, not just that grep was quiet.
+      - name: catalog-model has no EHDB dependency
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p catalog-model -e normal --prefix none)"
+          echo "$tree"
+          # A tree that does not even list catalog-model examined nothing.
+          echo "$tree" | grep -q '^catalog-model '
+          if echo "$tree" | grep -E '^ehdb'; then
+            echo "::error::catalog-model must not depend on EHDB (it is the storage-neutral crate other repos may depend on)"
+            exit 1
+          fi
+
       - name: Tests
         run: cargo test --workspace --all-targets
 
