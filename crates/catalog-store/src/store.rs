@@ -1,12 +1,19 @@
 //! The store: four `L0Engine`s and the folds over them.
 
 use crate::datasets::{
+    assert_forward_path_is_not_a_reverse_key, assert_forward_path_is_not_a_synthetic_key,
     AttributeDataset, AttributeOp, AttributeOpKind, EntityDataset, EntityOp, EntityOpKind,
     RelationDataset, RelationOp, RelationOpKind, TypeDataset, TypeOp,
 };
 use crate::fold_latest_by;
-use catalog_model::{Attribute, Entity, Relation, ResourceType};
+use catalog_model::{
+    Attribute, CatalogError, CatalogRepository, Entity, EntityRef, Relation, ResourceType,
+};
 use ehdb_l0::{Dataset, FlushPolicy, L0Config, L0Engine, LocalFsSubstrate};
+
+// Moved to `catalog_model::repository` with the trait that returns them; re-exported at
+// their old path so `catalog_store::store::Registered` and friends keep compiling.
+pub use catalog_model::{PartCounts, Registered, Ticked};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -87,55 +94,11 @@ impl StoreConfig {
     }
 }
 
-/// What one [`CatalogStore::register_from_source`] recorded.
-///
-/// The counts are returned separately rather than summed, because they answer different
-/// questions and a single total would hide a zero. A subscription with 2 edges and 0
-/// attributes and one with 0 edges and 2 attributes are very different situations, and
-/// "2" would describe both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Registered {
-    /// The entity op's sequence number.
-    pub op_seq: u64,
-    /// Relations appended to `c2`.
-    pub relations: usize,
-    /// Attributes appended to `c3`.
-    pub attributes: usize,
-}
-
-/// What one [`CatalogStore::tick`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ticked {
-    /// Parts sealed because they exceeded [`SEAL_MAX_AGE`].
-    pub sealed: usize,
-    /// Merges performed. Zero is the normal reading until a partition has roughly
-    /// `4 × seal_max_records` ops; see [`CatalogStore::tick`].
-    pub merged: usize,
-    /// Part files and substrate objects the manifest no longer references, deleted.
-    ///
-    /// ⚠ This is reported separately from `merged` on purpose. A merge that cuts the
-    /// part count while raising bytes on disk is a merge that costs storage instead of
-    /// saving it, and a single combined number cannot show that. It is exactly what was
-    /// measured before reclaim was wired in: 25 parts → 4, and disk **+42%**.
-    pub reclaimed: usize,
-}
-
-/// Sealed-part counts per dataset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PartCounts {
-    pub entities: usize,
-    pub attributes: usize,
-    pub relations: usize,
-    pub types: usize,
-}
-
-impl PartCounts {
-    pub fn total(&self) -> usize {
-        self.entities + self.attributes + self.relations + self.types
-    }
-}
-
 /// The catalog's four logs and the folds over them.
+///
+/// The EHDB-backed [`CatalogRepository`]. Every catalog method returns
+/// [`CatalogError`]; `ehdb_core::EhdbError` is converted at this boundary by
+/// `from_ehdb` and never escapes it.
 pub struct CatalogStore {
     entities: L0Engine<EntityDataset>,
     attributes: L0Engine<AttributeDataset>,
@@ -144,24 +107,45 @@ pub struct CatalogStore {
     shard_count: u32,
 }
 
-type Result<T> = std::result::Result<T, ehdb_core::EhdbError>;
+type Result<T> = std::result::Result<T, CatalogError>;
+
+/// Convert EHDB's error into the catalog's, **variant for variant**.
+///
+/// ⚠⚠ Each arm keeps the same variant and the same payload, so the rendered text is
+/// identical to what `EhdbError`'s `Display` produced (`"invalid identifier: …"`,
+/// `"storage error: …"`, …). `catalog-api` maps errors to HTTP statuses by that text,
+/// so collapsing everything into `Storage` here would turn every 400 into a 500.
+pub(crate) fn from_ehdb(e: ehdb_core::EhdbError) -> CatalogError {
+    use ehdb_core::EhdbError as E;
+    match e {
+        E::InvalidIdentifier(m) => CatalogError::InvalidIdentifier(m),
+        E::InvalidState(m) => CatalogError::InvalidState(m),
+        E::AlreadyExists(m) => CatalogError::AlreadyExists(m),
+        E::NotFound(m) => CatalogError::NotFound(m),
+        E::Storage(m) => CatalogError::Storage(m),
+    }
+}
 
 impl CatalogStore {
     /// Open all four datasets under one root.
     pub fn open(cfg: &StoreConfig) -> Result<Self> {
         let sub = |name: &str| -> Result<Arc<dyn ehdb_l0::DurableSubstrate>> {
-            Ok(Arc::new(LocalFsSubstrate::new(
-                cfg.root.join(name).join("substrate"),
-            )?))
+            Ok(Arc::new(
+                LocalFsSubstrate::new(cfg.root.join(name).join("substrate")).map_err(from_ehdb)?,
+            ))
         };
         Ok(Self {
-            entities: L0Engine::open(cfg.l0(EntityDataset::NAME), sub(EntityDataset::NAME)?)?,
+            entities: L0Engine::open(cfg.l0(EntityDataset::NAME), sub(EntityDataset::NAME)?)
+                .map_err(from_ehdb)?,
             attributes: L0Engine::open(
                 cfg.l0(AttributeDataset::NAME),
                 sub(AttributeDataset::NAME)?,
-            )?,
-            relations: L0Engine::open(cfg.l0(RelationDataset::NAME), sub(RelationDataset::NAME)?)?,
-            types: L0Engine::open(cfg.l0(TypeDataset::NAME), sub(TypeDataset::NAME)?)?,
+            )
+            .map_err(from_ehdb)?,
+            relations: L0Engine::open(cfg.l0(RelationDataset::NAME), sub(RelationDataset::NAME)?)
+                .map_err(from_ehdb)?,
+            types: L0Engine::open(cfg.l0(TypeDataset::NAME), sub(TypeDataset::NAME)?)
+                .map_err(from_ehdb)?,
             shard_count: cfg.shard_count,
         })
     }
@@ -169,8 +153,8 @@ impl CatalogStore {
     // --- writes -------------------------------------------------------------
 
     pub fn register(&mut self, entity: Entity) -> Result<u64> {
-        EntityOp::assert_forward_path_is_not_a_synthetic_key(&entity.path)
-            .map_err(ehdb_core::EhdbError::InvalidIdentifier)?;
+        assert_forward_path_is_not_a_synthetic_key(&entity.path)
+            .map_err(CatalogError::InvalidIdentifier)?;
         let type_name = entity.resource_type.clone();
         let path_for_index = entity.path.clone();
         let op = EntityOp {
@@ -183,7 +167,10 @@ impl CatalogStore {
         };
         // Forward first, for the same reason as the c3 reverse row: a crash between
         // the two leaves the forward answer complete and the listing short by one.
-        let forward_seq = self.entities.append_writer_assigned(op)?;
+        let forward_seq = self
+            .entities
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)?;
         self.write_type_index(&path_for_index, &type_name, true)?;
         Ok(forward_seq)
     }
@@ -205,7 +192,7 @@ impl CatalogStore {
                 live,
             },
         };
-        self.entities.append_writer_assigned(op)
+        self.entities.append_writer_assigned(op).map_err(from_ehdb)
     }
 
     /// **List every live resource of one type.**
@@ -219,7 +206,7 @@ impl CatalogStore {
     /// successfully. The sibling c3 index measured exactly that: 1 of 49.
     pub fn resources_of_type(&self, resource_type: &str) -> Result<Vec<String>> {
         let key = crate::datasets::type_key(resource_type);
-        let ops = self.entities.read_index_after(&key, 0)?;
+        let ops = self.entities.read_index_after(&key, 0).map_err(from_ehdb)?;
         let folded = fold_latest_by(ops, |o| match &o.op {
             EntityOpKind::TypeIndex { path, .. } => path.clone(),
             _ => o.path.clone(),
@@ -246,7 +233,10 @@ impl CatalogStore {
             version,
             op: EntityOpKind::Archived { at },
         };
-        let forward_seq = self.entities.append_writer_assigned(op)?;
+        let forward_seq = self
+            .entities
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)?;
         self.refresh_type_index(path)?;
         Ok(forward_seq)
     }
@@ -260,7 +250,10 @@ impl CatalogStore {
             version,
             op: EntityOpKind::Restored,
         };
-        let forward_seq = self.entities.append_writer_assigned(op)?;
+        let forward_seq = self
+            .entities
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)?;
         self.refresh_type_index(path)?;
         Ok(forward_seq)
     }
@@ -293,7 +286,7 @@ impl CatalogStore {
         // So: scan for the most recent `Registered` op regardless of what later
         // archive/restore ops say about it. A path that was never registered has no
         // type and nothing to index.
-        let ops = self.entities.read_index_after(path, 0)?;
+        let ops = self.entities.read_index_after(path, 0).map_err(from_ehdb)?;
         let type_name = ops.iter().rev().find_map(|o| match &o.op {
             EntityOpKind::Registered(e) => Some(e.resource_type.clone()),
             _ => None,
@@ -320,8 +313,7 @@ impl CatalogStore {
     /// forward read says it does not, which is a contradiction between two stores
     /// and far worse to reason about.
     pub fn set_attribute(&mut self, path: &str, attr: Attribute) -> Result<u64> {
-        AttributeOp::assert_forward_path_is_not_a_reverse_key(path)
-            .map_err(ehdb_core::EhdbError::InvalidIdentifier)?;
+        assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
 
         // ⚠⚠ Validated HERE and deliberately NOT during extraction.
         //
@@ -336,7 +328,7 @@ impl CatalogStore {
         // `catalog_model::constraints`. A speculative constraint is worse than none: it
         // refuses real data and gets switched off.
         catalog_model::validate_attribute(&attr.name, &attr.value)
-            .map_err(|v| ehdb_core::EhdbError::InvalidIdentifier(v.to_string()))?;
+            .map_err(|v| CatalogError::InvalidIdentifier(v.to_string()))?;
         self.set_attribute_unchecked(path, attr)
     }
 
@@ -361,8 +353,7 @@ impl CatalogStore {
     /// So extraction records what the document says, and an explicit write asserts a
     /// claim. A catalogue that only admits valid data cannot report invalid data.
     fn set_attribute_unchecked(&mut self, path: &str, attr: Attribute) -> Result<u64> {
-        AttributeOp::assert_forward_path_is_not_a_reverse_key(path)
-            .map_err(ehdb_core::EhdbError::InvalidIdentifier)?;
+        assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
         let name = attr.name.clone();
         let op = AttributeOp {
             // Assigned by the engine in `append_writer_assigned`; see
@@ -371,7 +362,10 @@ impl CatalogStore {
             path: path.to_string(),
             op: AttributeOpKind::Set(Box::new(attr)),
         };
-        let forward_seq = self.attributes.append_writer_assigned(op)?;
+        let forward_seq = self
+            .attributes
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)?;
         self.write_reverse(path, &name, true)?;
         Ok(forward_seq)
     }
@@ -385,8 +379,7 @@ impl CatalogStore {
     /// accumulate resources that stopped using it. That is a wrong answer that
     /// never self-corrects.
     pub fn unset_attribute(&mut self, path: &str, name: &str) -> Result<u64> {
-        AttributeOp::assert_forward_path_is_not_a_reverse_key(path)
-            .map_err(ehdb_core::EhdbError::InvalidIdentifier)?;
+        assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
         let op = AttributeOp {
             // Assigned by the engine in `append_writer_assigned`; see
             // `Dataset::assign_sort_key`. A placeholder here, never the real key.
@@ -397,7 +390,10 @@ impl CatalogStore {
                 lang: None,
             },
         };
-        let forward_seq = self.attributes.append_writer_assigned(op)?;
+        let forward_seq = self
+            .attributes
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)?;
         self.write_reverse(path, name, false)?;
         Ok(forward_seq)
     }
@@ -415,7 +411,9 @@ impl CatalogStore {
                 live,
             },
         };
-        self.attributes.append_writer_assigned(op)
+        self.attributes
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)
     }
 
     /// Assert an edge, writing the forward row **and** its reverse-edge row.
@@ -436,7 +434,10 @@ impl CatalogStore {
             from_path: from.clone(),
             op: RelationOpKind::Asserted(Box::new(rel)),
         };
-        let forward_seq = self.relations.append_writer_assigned(op)?;
+        let forward_seq = self
+            .relations
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)?;
         self.write_reverse_edge(&to, &from, &kind, true)?;
         Ok(forward_seq)
     }
@@ -462,7 +463,7 @@ impl CatalogStore {
             .map(|k| k.discriminant())
             .collect();
         if !known.contains(&kind) {
-            return Err(ehdb_core::EhdbError::InvalidIdentifier(format!(
+            return Err(CatalogError::InvalidIdentifier(format!(
                 "unknown relation kind {kind:?}; a tombstone with an unrecognised kind \
                  would match no edge and silently no-op. Known: {known:?}"
             )));
@@ -476,7 +477,10 @@ impl CatalogStore {
                 kind: kind.to_string(),
             },
         };
-        let forward_seq = self.relations.append_writer_assigned(op)?;
+        let forward_seq = self
+            .relations
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)?;
         self.write_reverse_edge(&to_path, from_path, kind, false)?;
         Ok(forward_seq)
     }
@@ -499,7 +503,7 @@ impl CatalogStore {
                 live,
             },
         };
-        self.relations.append_writer_assigned(op)
+        self.relations.append_writer_assigned(op).map_err(from_ehdb)
     }
 
     /// **Who calls this?** Every live source that points at `to_path`.
@@ -517,7 +521,10 @@ impl CatalogStore {
     /// Returns `(from_path, kind)` pairs, sorted.
     pub fn relations_to(&self, to_path: &str) -> Result<Vec<(String, String)>> {
         let key = crate::datasets::edge_to_key(to_path);
-        let ops = self.relations.read_index_after(&key, 0)?;
+        let ops = self
+            .relations
+            .read_index_after(&key, 0)
+            .map_err(from_ehdb)?;
         let folded = fold_latest_by(ops, |o| match &o.op {
             RelationOpKind::ReverseEdge {
                 from_path, kind, ..
@@ -548,15 +555,17 @@ impl CatalogStore {
             name: t.name.clone(),
             declared: t.clone(),
         };
-        let seq = self.types.append_writer_assigned(op)?;
+        let seq = self.types.append_writer_assigned(op).map_err(from_ehdb)?;
         // And index it under the registry key, so the set of declared types is
         // enumerable. Without this a declared type is reachable only if you already
         // know its name — see `TYPE_REGISTRY_KEY` for why that was a real defect.
-        self.types.append_writer_assigned(TypeOp {
-            op_seq: 0,
-            name: crate::datasets::TYPE_REGISTRY_KEY.to_string(),
-            declared: t,
-        })?;
+        self.types
+            .append_writer_assigned(TypeOp {
+                op_seq: 0,
+                name: crate::datasets::TYPE_REGISTRY_KEY.to_string(),
+                declared: t,
+            })
+            .map_err(from_ehdb)?;
         Ok(seq)
     }
 
@@ -568,7 +577,8 @@ impl CatalogStore {
     pub fn resource_types(&self) -> Result<Vec<ResourceType>> {
         let ops = self
             .types
-            .read_index_after(crate::datasets::TYPE_REGISTRY_KEY, 0)?;
+            .read_index_after(crate::datasets::TYPE_REGISTRY_KEY, 0)
+            .map_err(from_ehdb)?;
         let folded = fold_latest_by(ops, |o| o.declared.name.clone());
         let mut out: Vec<ResourceType> = folded.into_values().map(|o| o.declared).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -639,7 +649,7 @@ impl CatalogStore {
     /// ⚠ Folded **per version**, not per path. One `path` carries many versions, so
     /// the index key does not identify the folded entity — see [`fold_latest_by`].
     pub fn versions(&self, path: &str) -> Result<Vec<Entity>> {
-        let ops = self.entities.read_index_after(path, 0)?;
+        let ops = self.entities.read_index_after(path, 0).map_err(from_ehdb)?;
         // Type-index rows excluded from the fold INPUT; see the same note on
         // `attributes`. They carry `version: 0`, so admitting them would create a
         // phantom version 0 alongside the real ones.
@@ -662,7 +672,7 @@ impl CatalogStore {
 
     /// The newest non-archived version at `path`.
     pub fn latest(&self, path: &str) -> Result<Option<Entity>> {
-        let ops = self.entities.read_index_after(path, 0)?;
+        let ops = self.entities.read_index_after(path, 0).map_err(from_ehdb)?;
         let ops: Vec<_> = ops.into_iter().filter(|o| !o.op.is_type_index()).collect();
         // Replay per version so archive/restore apply to the version they name.
         let mut per_version: BTreeMap<u32, (Option<Entity>, Option<i64>)> = BTreeMap::new();
@@ -689,7 +699,10 @@ impl CatalogStore {
     ///
     /// ⚠ This is where a copied `ProjectionStore` fold loses data silently.
     pub fn attributes(&self, path: &str) -> Result<BTreeMap<String, Attribute>> {
-        let ops = self.attributes.read_index_after(path, 0)?;
+        let ops = self
+            .attributes
+            .read_index_after(path, 0)
+            .map_err(from_ehdb)?;
 
         // ⚠ Reverse rows are excluded from the fold INPUT, not from its output.
         //
@@ -723,7 +736,10 @@ impl CatalogStore {
         &self,
         path: &str,
     ) -> Result<BTreeMap<(String, Option<String>), Attribute>> {
-        let ops = self.attributes.read_index_after(path, 0)?;
+        let ops = self
+            .attributes
+            .read_index_after(path, 0)
+            .map_err(from_ehdb)?;
         let forward: Vec<_> = ops.into_iter().filter(|o| !o.op.is_reverse()).collect();
         let folded = fold_latest_by(forward, |o| o.op.fold_key());
         Ok(folded
@@ -778,8 +794,7 @@ impl CatalogStore {
 
     /// Remove **one translation**, leaving the other languages and the neutral value.
     pub fn unset_localized_attribute(&mut self, path: &str, name: &str, lang: &str) -> Result<u64> {
-        AttributeOp::assert_forward_path_is_not_a_reverse_key(path)
-            .map_err(ehdb_core::EhdbError::InvalidIdentifier)?;
+        assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
         let op = AttributeOp {
             op_seq: 0,
             path: path.to_string(),
@@ -792,7 +807,9 @@ impl CatalogStore {
         // "which resources carry attribute N", which stays true while ANY language or
         // the neutral value remains. Tombstoning on one translation would drop the
         // resource from that answer while it still carries the attribute.
-        self.attributes.append_writer_assigned(op)
+        self.attributes
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)
     }
 
     /// **Reverse lookup: every live resource carrying the attribute `name`.**
@@ -814,7 +831,10 @@ impl CatalogStore {
     /// Returns paths sorted, so a caller diffing two runs sees a stable order.
     pub fn resources_with_attribute(&self, name: &str) -> Result<Vec<String>> {
         let key = crate::datasets::reverse_key(name);
-        let ops = self.attributes.read_index_after(&key, 0)?;
+        let ops = self
+            .attributes
+            .read_index_after(&key, 0)
+            .map_err(from_ehdb)?;
 
         // Fold per PATH: the latest op for each path under this key decides whether
         // that path still carries the attribute.
@@ -841,7 +861,10 @@ impl CatalogStore {
 
     /// Every live outgoing edge from `from_path`.
     pub fn relations_from(&self, from_path: &str) -> Result<Vec<Relation>> {
-        let ops = self.relations.read_index_after(from_path, 0)?;
+        let ops = self
+            .relations
+            .read_index_after(from_path, 0)
+            .map_err(from_ehdb)?;
         // Reverse rows excluded from the fold INPUT, as in the sibling indexes.
         let ops: Vec<_> = ops.into_iter().filter(|o| !o.is_reverse_edge()).collect();
         let folded = fold_latest_by(ops, |o| o.edge_key());
@@ -859,7 +882,7 @@ impl CatalogStore {
     /// The current declaration for one resource type.
     pub fn resource_type(&self, name: &str) -> Result<Option<ResourceType>> {
         let key = name.to_lowercase();
-        let ops = self.types.read_index_after(&key, 0)?;
+        let ops = self.types.read_index_after(&key, 0).map_err(from_ehdb)?;
         Ok(fold_latest_by(ops, |o| o.name.clone())
             .into_iter()
             .next_back()
@@ -920,24 +943,24 @@ impl CatalogStore {
     ///   equality check, which this store does not perform.
     pub fn tick(&mut self) -> Result<Ticked> {
         let mut sealed = 0;
-        sealed += self.entities.seal_aged_parts()?;
-        sealed += self.attributes.seal_aged_parts()?;
-        sealed += self.relations.seal_aged_parts()?;
-        sealed += self.types.seal_aged_parts()?;
+        sealed += self.entities.seal_aged_parts().map_err(from_ehdb)?;
+        sealed += self.attributes.seal_aged_parts().map_err(from_ehdb)?;
+        sealed += self.relations.seal_aged_parts().map_err(from_ehdb)?;
+        sealed += self.types.seal_aged_parts().map_err(from_ehdb)?;
 
         let mut merged = 0;
-        merged += self.entities.run_pending_merges()?;
-        merged += self.attributes.run_pending_merges()?;
-        merged += self.relations.run_pending_merges()?;
-        merged += self.types.run_pending_merges()?;
+        merged += self.entities.run_pending_merges().map_err(from_ehdb)?;
+        merged += self.attributes.run_pending_merges().map_err(from_ehdb)?;
+        merged += self.relations.run_pending_merges().map_err(from_ehdb)?;
+        merged += self.types.run_pending_merges().map_err(from_ehdb)?;
 
         // After the merges, never before: the manifest swap inside `run_pending_merges`
         // is what makes the source parts unreferenced in the first place.
         let mut reclaimed = 0;
-        reclaimed += self.entities.reclaim_orphans()?;
-        reclaimed += self.attributes.reclaim_orphans()?;
-        reclaimed += self.relations.reclaim_orphans()?;
-        reclaimed += self.types.reclaim_orphans()?;
+        reclaimed += self.entities.reclaim_orphans().map_err(from_ehdb)?;
+        reclaimed += self.attributes.reclaim_orphans().map_err(from_ehdb)?;
+        reclaimed += self.relations.reclaim_orphans().map_err(from_ehdb)?;
+        reclaimed += self.types.reclaim_orphans().map_err(from_ehdb)?;
 
         // ⚠ Recorded here, not left to the caller. The counters existed as return
         // values and nothing recorded them — the reachability-vs-existence shape
@@ -964,6 +987,140 @@ impl CatalogStore {
             attributes: count(self.attributes.manifest_snapshot()),
             relations: count(self.relations.manifest_snapshot()),
             types: count(self.types.manifest_snapshot()),
+        }
+    }
+}
+
+/// The EHDB-backed repository: every method delegates to the inherent method of the same
+/// name, which is where the logic and its documentation live.
+///
+/// ⚠ `CatalogStore::method(self, …)` resolves to the **inherent** method — inherent
+/// associated functions take precedence over trait ones — so these are delegations, not
+/// recursion. The inherent methods are kept so the many existing callers holding a
+/// concrete `CatalogStore` need no trait import.
+impl CatalogRepository for CatalogStore {
+    fn register(&mut self, entity: Entity) -> Result<u64> {
+        CatalogStore::register(self, entity)
+    }
+
+    fn register_from_source(
+        &mut self,
+        entity: Entity,
+        source: &str,
+        extracted_at: i64,
+    ) -> Result<Registered> {
+        CatalogStore::register_from_source(self, entity, source, extracted_at)
+    }
+
+    fn archive(&mut self, path: &str, version: u32, at: i64) -> Result<u64> {
+        CatalogStore::archive(self, path, version, at)
+    }
+
+    fn restore(&mut self, path: &str, version: u32) -> Result<u64> {
+        CatalogStore::restore(self, path, version)
+    }
+
+    fn versions(&self, path: &str) -> Result<Vec<Entity>> {
+        CatalogStore::versions(self, path)
+    }
+
+    fn latest(&self, path: &str) -> Result<Option<Entity>> {
+        CatalogStore::latest(self, path)
+    }
+
+    fn resources_of_type(&self, resource_type: &str) -> Result<Vec<String>> {
+        CatalogStore::resources_of_type(self, resource_type)
+    }
+
+    fn set_attribute(&mut self, path: &str, attr: Attribute) -> Result<u64> {
+        CatalogStore::set_attribute(self, path, attr)
+    }
+
+    fn unset_attribute(&mut self, path: &str, name: &str) -> Result<u64> {
+        CatalogStore::unset_attribute(self, path, name)
+    }
+
+    fn unset_localized_attribute(&mut self, path: &str, name: &str, lang: &str) -> Result<u64> {
+        CatalogStore::unset_localized_attribute(self, path, name, lang)
+    }
+
+    fn attributes(&self, path: &str) -> Result<BTreeMap<String, Attribute>> {
+        CatalogStore::attributes(self, path)
+    }
+
+    fn attributes_all_langs(
+        &self,
+        path: &str,
+    ) -> Result<BTreeMap<(String, Option<String>), Attribute>> {
+        CatalogStore::attributes_all_langs(self, path)
+    }
+
+    fn attributes_in(&self, path: &str, lang: &str) -> Result<BTreeMap<String, Attribute>> {
+        CatalogStore::attributes_in(self, path, lang)
+    }
+
+    fn languages_of(&self, path: &str) -> Result<Vec<String>> {
+        CatalogStore::languages_of(self, path)
+    }
+
+    fn resources_with_attribute(&self, name: &str) -> Result<Vec<String>> {
+        CatalogStore::resources_with_attribute(self, name)
+    }
+
+    fn assert_relation(&mut self, rel: Relation) -> Result<u64> {
+        CatalogStore::assert_relation(self, rel)
+    }
+
+    fn retract_relation(&mut self, from_path: &str, to: EntityRef, kind: &str) -> Result<u64> {
+        CatalogStore::retract_relation(self, from_path, to, kind)
+    }
+
+    fn relations_from(&self, from_path: &str) -> Result<Vec<Relation>> {
+        CatalogStore::relations_from(self, from_path)
+    }
+
+    fn relations_to(&self, to_path: &str) -> Result<Vec<(String, String)>> {
+        CatalogStore::relations_to(self, to_path)
+    }
+
+    fn declare_type(&mut self, t: ResourceType) -> Result<u64> {
+        CatalogStore::declare_type(self, t)
+    }
+
+    fn resource_types(&self) -> Result<Vec<ResourceType>> {
+        CatalogStore::resource_types(self)
+    }
+
+    fn resource_type(&self, name: &str) -> Result<Option<ResourceType>> {
+        CatalogStore::resource_type(self, name)
+    }
+
+    fn tick(&mut self) -> Result<Ticked> {
+        CatalogStore::tick(self)
+    }
+
+    fn part_counts(&self) -> PartCounts {
+        CatalogStore::part_counts(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ⚠ `catalog-api` returns `CatalogError`'s text as the response body and picks the
+    /// status from it, so the conversion must render exactly what `EhdbError` did.
+    #[test]
+    fn every_ehdb_error_renders_identically_after_conversion() {
+        use ehdb_core::EhdbError as E;
+        for e in [
+            E::InvalidIdentifier("x".into()),
+            E::InvalidState("x".into()),
+            E::AlreadyExists("x".into()),
+            E::NotFound("x".into()),
+            E::Storage("x".into()),
+        ] {
+            assert_eq!(from_ehdb(e.clone()).to_string(), e.to_string());
         }
     }
 }

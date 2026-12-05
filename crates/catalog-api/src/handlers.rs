@@ -5,7 +5,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::Json;
-use catalog_model::{Attribute, AttributeValue, Entity, EntityRef, Provenance, Relation};
+use catalog_model::{
+    Attribute, AttributeValue, CatalogRepository, Entity, EntityRef, Provenance, Relation,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -46,7 +48,9 @@ fn store_err(e: impl std::fmt::Display) -> (StatusCode, String) {
 /// ⚠ A poisoned mutex means a previous writer panicked mid-append. Returning 500 is
 /// correct: the store's ordering invariant may be broken, and serving reads as though
 /// nothing happened would be the silent-wrong-answer shape.
-fn lock(state: &ApiState) -> ApiResult<std::sync::MutexGuard<'_, catalog_store::CatalogStore>> {
+fn lock(
+    state: &ApiState,
+) -> ApiResult<std::sync::MutexGuard<'_, dyn CatalogRepository + Send + 'static>> {
     state.store.lock().map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -825,7 +829,7 @@ pub async fn ingest(
 
     let res = {
         let mut s = lock(&state)?;
-        catalog_ingest::ingest(&mut s, &source, &req.subpath, at)
+        catalog_ingest::ingest(&mut *s, &source, &req.subpath, at)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("ingest: {e}")))?
     };
 

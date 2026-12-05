@@ -21,6 +21,9 @@ pub use datasets::{
     DATASET_C2_RELATION, DATASET_C3_ATTRIBUTE, DATASET_C4_TYPE,
 };
 pub use store::{CatalogStore, PartCounts, Registered, StoreConfig, Ticked};
+// The storage-neutral boundary, re-exported so a caller holding a `CatalogStore` can
+// name the trait and error without a second import path.
+pub use catalog_model::{CatalogError, CatalogRepository, CatalogResult};
 
 use std::collections::BTreeMap;
 
