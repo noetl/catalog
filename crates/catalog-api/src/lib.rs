@@ -31,7 +31,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use catalog_store::CatalogStore;
+use catalog_model::CatalogRepository;
 
 pub mod auth;
 pub mod handlers;
@@ -39,6 +39,14 @@ pub mod handlers;
 /// The env var carrying the internal API token, named identically to the server's so a
 /// deployment sets one value.
 pub const TOKEN_ENV: &str = "NOETL_INTERNAL_API_TOKEN";
+
+/// The repository the API serves, behind the single-writer mutex.
+///
+/// A trait object rather than a type parameter: axum state must be one concrete type,
+/// and a generic `ApiState<S>` would thread `S` through the router and every handler for
+/// no runtime gain — each request already takes a lock, so one vtable call is noise.
+/// `Send` is required because the state crosses tokio worker threads.
+pub type SharedRepository = Arc<Mutex<dyn CatalogRepository + Send>>;
 
 /// Shared state: the single-writer store, and the expected internal token.
 ///
@@ -50,7 +58,7 @@ pub const TOKEN_ENV: &str = "NOETL_INTERNAL_API_TOKEN";
 /// binary. State-carried config is explicit, injectable, and has no hidden global.
 #[derive(Clone)]
 pub struct ApiState {
-    pub store: Arc<Mutex<CatalogStore>>,
+    pub store: SharedRepository,
     /// `None` means **unconfigured**, which refuses every write with 503. It never means
     /// "allow" — a privileged surface gets no permissive default.
     pub token: Option<String>,
@@ -58,7 +66,9 @@ pub struct ApiState {
 
 impl ApiState {
     /// Reads the expected token from [`TOKEN_ENV`]. An unset or blank value is `None`.
-    pub fn new(store: CatalogStore) -> Self {
+    ///
+    /// Takes any [`CatalogRepository`]; the binary passes a `catalog_store::CatalogStore`.
+    pub fn new<S: CatalogRepository + Send + 'static>(store: S) -> Self {
         let token = std::env::var(TOKEN_ENV)
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -69,7 +79,10 @@ impl ApiState {
     }
 
     /// Explicit token, for tests and for a caller that sources it elsewhere.
-    pub fn with_token(store: CatalogStore, token: Option<String>) -> Self {
+    pub fn with_token<S: CatalogRepository + Send + 'static>(
+        store: S,
+        token: Option<String>,
+    ) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
             token: token.filter(|v| !v.trim().is_empty()),

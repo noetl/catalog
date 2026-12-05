@@ -82,6 +82,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -164,17 +170,19 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "ehdb-core"
 version = "0.1.0"
-source = "git+https://github.com/noetl/ehdb?tag=v0.4.5#688924f760d27e07ef6f76fb979c3a8551823724"
+source = "git+https://github.com/noetl/ehdb?tag=v0.15.1#4237479667ffab1e0614cf0423d8916ddb445b51"
 dependencies = [
  "arrow-schema",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "ehdb-l0"
 version = "0.1.0"
-source = "git+https://github.com/noetl/ehdb?tag=v0.4.5#688924f760d27e07ef6f76fb979c3a8551823724"
+source = "git+https://github.com/noetl/ehdb?tag=v0.15.1#4237479667ffab1e0614cf0423d8916ddb445b51"
 dependencies = [
+ "base64",
  "ehdb-core",
  "serde",
  "serde_json",

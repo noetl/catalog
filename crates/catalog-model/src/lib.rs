@@ -33,6 +33,8 @@ mod resource_type;
 
 pub mod constraints;
 pub mod noetl_types;
+pub mod ops;
+pub mod repository;
 
 pub use attribute::{Attribute, AttributeValue};
 pub use constraints::{validate_attribute, ConstraintViolation};
@@ -40,6 +42,9 @@ pub use entity::{Entity, EntityRef};
 pub use noetl_types::{is_known_noetl_type, noetl_resource_types, noetl_type_description};
 pub use relation::{
     Cardinality, ForeignKey, Provenance, ReferentialAction, Relation, RelationKind,
+};
+pub use repository::{
+    CatalogError, CatalogRepository, CatalogResult, PartCounts, Registered, Ticked,
 };
 pub use resource_type::ResourceType;
 
