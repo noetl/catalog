@@ -1,0 +1,97 @@
+# Architecture and crates
+
+As of [v1.0.1](https://github.com/noetl/catalog/releases/tag/v1.0.1) (code layout unchanged since v1.0.0) the workspace is five crates. `catalog-store` is the only crate with a *direct* EHDB dependency — the only one that names EHDB types; `catalog-ingest` and `catalog-api` reach EHDB only transitively through it.
+
+| crate | what it is | depends on EHDB? |
+| :-- | :-- | :-- |
+| `catalog-model` | types (`Entity`, `ResourceType`, `Attribute`, `Relation`), noetl's six types, `CatalogRepository` + `CatalogError` | **no** — CI runs `cargo tree -p catalog-model -e normal` and fails if an `ehdb*` crate appears |
+| `catalog-extract` | reads a playbook or subscription source for the references and facts it declares | **no** |
+| `catalog-store` | `CatalogStore`: four EHDB datasets, folds, reverse indexes | yes (`ehdb-l0` + `ehdb-core` at tag `v0.15.1`) |
+| `catalog-ingest` | walks a directory or git ref and registers what it finds (lib + `catalog` CLI) | yes (via store) |
+| `catalog-api` | `/api/catalog/*` router and the `catalog-server` binary | yes (via store) |
+
+```
+crates/catalog-model/
+crates/catalog-extract/
+crates/catalog-store/
+crates/catalog-ingest/
+crates/catalog-api/
+design/catalog-model.md
+```
+
+⚠ **A crate that EHDB itself might depend on must depend only on `catalog-model`.** Pulling in `catalog-store`, `catalog-ingest`, or `catalog-api` from EHDB would be a dependency cycle. EHDB already has two unrelated "catalog" names (`ehdb-catalog` and the D7 registry in `ehdb-l0`); this repo is a third, separate thing.
+
+`catalog-api` and `catalog-ingest` are written against the [`CatalogRepository`](https://github.com/noetl/catalog/blob/v1.0.1/crates/catalog-model/src/repository.rs) trait in `catalog-model`. `CatalogStore` is the EHDB-backed implementation. `CatalogError` lives in the same crate so a consumer can name failures without linking EHDB. Its `Display` prefixes (`invalid identifier:`, `invalid state:`, `already exists:`, `not found:`, `storage error:`) are its `Display` contract. Only some of them affect HTTP status. `catalog-api`'s `store_err` returns 400 when the message starts with `invalid identifier` or contains `is not one of`, `must be a flag`, `must not be empty`, `unknown relation kind`, or `not a known`. Everything else returns 500, including `invalid state:`, `already exists:`, `not found:`, and `storage error:`.
+
+## The model
+
+```
+ResourceType  ──<  Entity  >──  Attribute
+                     │
+                     └──<  Relation  >──  Entity
+```
+
+| type | what it is |
+| :-- | :-- |
+| `ResourceType` | the type registry. `executable`, `catalogued`, optional `attribute_schema`, optional `supertype`. `ResourceType::new` lowercases the name |
+| `Entity` / `EntityRef` | a catalogued resource at one version; identity is `(resource_type, path, version)`. `version` is `u32`. `content` is `Option` while `content_sha256` is not — `None` means *not fetched*, never *empty* |
+| `Attribute` / `AttributeValue` | typed metadata — `Text` `Integer` `Measure` `Flag` `Timestamp` `Ref` `Json`. `Json` is not queryable |
+| `Relation` | a directed edge with a `RelationKind` and a `Provenance` (`Declared` / `Extracted` / `Observed`). Only `Observed` is evidence of execution |
+
+An unpinned `EntityRef` stays unpinned; defaulting a version would fabricate a claim the source never made.
+
+### noetl's six types
+
+Discovered from `noetl.resource`, plus `subscription` (first-class in the server, **not** seeded in `noetl.resource`):
+
+| type | `executable` | `catalogued` |
+| :-- | :-- | :-- |
+| `playbook` | true | true |
+| `credential` | false | true |
+| `mcp` | false | true |
+| `agent` | true | true |
+| `memory` | false | true |
+| `subscription` | true | true |
+
+This list is a convenience seed, **not a gate**. Ingest reports a type it has never seen; it does not refuse it. A resource type is not a tool kind: `agent` and `mcp` are valid resource types and rejected tool kinds.
+
+Adding a type is data: append a `ResourceType` record (`c4`). If its references live somewhere new in the document, add an arm to `catalog_extract::find_references`. `find_references` has one special arm, `subscription`; every other kind — including an unknown one, or a document with no `kind` — takes the default playbook arm, which walks a `workflow:` block if one is present. An unknown kind is still registerable, never an error: it yields no references unless the document contains a `workflow:` block, in which case that block is scanned the way a playbook's would be.
+
+`spec.auth` on a subscription names a **credential**. The catalog records the `Requires` edge even when the secret itself lives in `noetl.credential`, because "this subscription needs alias X" is a real dependency.
+
+## Four datasets — that number does not move
+
+`c1` entities · `c2` relations · `c3` attributes · `c4` types. **AC3 asserts the `Dataset` impl count is exactly four.** Adding an object type must not add storage shape. `tests/adding_a_resource_type_costs_no_schema.rs` exercises a type the crate has never heard of and asserts the count does not change.
+
+Three reverse indexes and one type registry live *inside* the existing datasets as a second row kind, keyed by a control-character sentinel. `ehdb-l0` matches `index_key` by exact string equality, so the key spaces are disjoint:
+
+| dataset | forward key | synthetic key | answers |
+| :-- | :-- | :-- | :-- |
+| `c1` | `path` | `\u{1}type/<kind>` | every object of type X |
+| `c2` | `from_path` | `\u{1}to/<path>` | **what references X** |
+| `c3` | `path` | `\u{1}attr/<name>` | which objects carry attribute N |
+| `c4` | type `name` | `\u{1}alltypes` (`TYPE_REGISTRY_KEY`, one shared key) | every declared resource type |
+
+A forward entity or attribute write whose path intrudes on a synthetic key is **refused**: entity registration calls `assert_forward_path_is_not_a_synthetic_key`, attribute writes call `assert_forward_path_is_not_a_reverse_key`. `assert_relation` / `retract_relation` have no such guard against the `c2` `\u{1}to/` key space. Each reverse row carries a `live` flag (a tombstone); without it an unset/archive would leave the resource in the reverse answer forever. `partition()` is derived from `index_key()`, never from the path. Synthetic rows are excluded from a forward fold's *input*, not its output — otherwise a reverse attribute row would shadow a real attribute, or a type row with `version: 0` would invent a phantom version.
+
+### The fold trap (this is already written; do not regress it)
+
+EHDB has no `Projection` / `Fold` trait. The in-tree idiom is latest-op-wins via `.last()` on `read_index_after`. That is correct only when the index key uniquely identifies the thing being folded.
+
+Every one of this crate's four datasets has at least one key where it is **wrong**: many versions, attribute names, edges, or declared types coexist under one key. Even in `c4`, where the per-name lookup can be latest-only, `declare_type` also writes a row under the shared `TYPE_REGISTRY_KEY` (`\u{1}alltypes`), and `resource_types()` must fold those rows by `declared.name` — a `.last()` there would return a single declared type. On any multi-record key `.last()` keeps exactly one and *returns a plausible-looking row*. The store folds by accumulating into a map in `op_seq` order (`catalog_store::fold_latest_by`). Assertions against these indexes are set equality, never a count — a count of 49 can still be the wrong 49.
+
+## EHDB operational requirements
+
+| requirement | why it is not optional |
+| :-- | :-- |
+| set `seal_max_age` **and** run a timer driving `seal_aged_parts()` (`CatalogRepository::tick`) | The default `None` leaves the durability window unbounded in time. Setting the field without a timer is inert. The catalog is often idle, which is the worst case |
+| `FlushPolicy::EveryAppend` | Catalog writes are rare and matter individually |
+| leave `manifest_retain` at its default of 32 | `0` means unbounded |
+| pin the same ehdb tag as any process sharing `local_root` | `FORMAT_VERSION` is written, matched, or refused. The on-disk `FORMAT_VERSION` is 1 at both the previous pin `v0.4.5` and `v0.15.1`, so stores written under `v0.4.5` reopen unchanged |
+| single writer, `shard_count = 1` | `L0Engine` takes `&mut self` and has no built-in mutual exclusion. `catalog-api` serializes writes behind a mutex for this reason |
+
+Both `ehdb-l0` and `ehdb-core` pins **must move together** — `ehdb-l0` depends on `ehdb-core`, so mismatched tags put two `ehdb-core` packages (and two incompatible `EhdbError` types) in one graph. Do not pin `ehdb-reference` (older parallel lineage; its election/fencing is non-authoritative).
+
+## Acceptance criteria
+
+Nine of the ten criteria in the design spec are cited to real tests in `crates/catalog-store/tests/spec_acceptance_traceability.rs`. **AC10 is still open:** `catalog-api` now serves `/api/catalog/*` (the "no consumer on any serving path" half is closed), but "the existing `/api/catalog` wire shapes are unchanged" and "the e2e register→execute loop passes" are claims about `noetl/server`, and nothing in `noetl/server` links `catalog-store`.
