@@ -10,8 +10,14 @@ So the pages live here until someone saves one page in the UI. Then:
 
 ```bash
 git clone git@github.com:noetl/catalog.wiki.git
-cp docs/wiki/Home.md catalog.wiki/Home.md
-cd catalog.wiki && git add -A && git commit -m "docs: the catalog wiki Home" && git push
+cp docs/wiki/Home.md \
+   docs/wiki/Architecture.md \
+   docs/wiki/Using-catalog-as-a-library.md \
+   docs/wiki/Ingest-and-API.md \
+   docs/wiki/Releasing.md \
+   docs/wiki/_Sidebar.md \
+   catalog.wiki/
+cd catalog.wiki && git add -A && git commit -m "docs: catalog wiki pages for v1.0.1" && git push
 ```
 
 Tracked as part of noetl/ai-meta#427. This directory is staging, not a second home —
