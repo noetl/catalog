@@ -7,6 +7,8 @@ playbooks first — persisted through [EHDB](https://github.com/noetl/ehdb).
 > [`design/catalog-model.md`](design/catalog-model.md). The crates here are
 > scaffolding plus a real CI gate; the model is landed incrementally behind
 > flags, with the spec as the reference.
+>
+> See also: unified catalog design, roadmap and accepted ADRs: [`design/unified-catalog.md`](design/unified-catalog.md).
 
 ## What this is
 

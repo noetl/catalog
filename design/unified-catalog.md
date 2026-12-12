@@ -1,0 +1,822 @@
+# NoETL Unified Catalog: Architecture Design and Roadmap
+
+| | |
+| :-- | :-- |
+| **Status** | Accepted design |
+| **Date** | 2026-12-11 |
+| **Applies to** | noetl/catalog `main` at `f355b12` (crate code identical to release v1.0.1 at `756f3c6`) |
+| **Decisions** | §8, ADR-1 to ADR-5, all Accepted (2026-12-11) |
+| **Builds on** | [`catalog-model.md`](catalog-model.md) (the design spec; this document extends it and does not replace it) |
+
+**Naming note.** The persisted field today is `Entity.version: u32` (`crates/catalog-model/src/entity.rs`). This document calls that number the **revision** to keep it apart from the optional semver label introduced in ADR-2. No field is renamed on the wire.
+
+## 0. Executive summary
+
+- **Extend the existing design; do not replace it.** noetl/catalog@f355b12 is already a generic, event-sourced entity/attribute/relation (EAV) catalog on EHDB. It has four datasets (`c1` entities through `c4` types), and adding a resource type costs rows, not schema (AC3). The unified catalog adds exactly ten new resource types as data: `tool`, `wasm_module`, `bundle` (§2.5), `schema` (§2.4), `lock` (§2.6), `dataset`, `artifact`, `model` (§2.7, ADR-1), `publisher_key` and `trust_policy` (§2.8). The existing types (`playbook`, `credential`, `mcp`, `agent`, `memory`, `subscription`) are unchanged. All ten are declared in `noetl_types` by PR 5 (typed facades and resource-type declarations). It adds typed facades in `catalog-model` and a few additive op/relation variants. **No fifth dataset.**
+- **Version identity has two parts (ADR-2).** The storage key stays `(path, revision: u32)` (today's `Entity.version`), which stays wire-compatible with the server's integer `version` and `catalog_id`. A semver label is attached at most once per revision and is immutable. Both resolve through one deterministic reference grammar that is a superset of the server's existing `PlaybookRef` (`a/b`, `a/b@3`, `@latest`, `@sha256:…`) plus exact semver (`@1.2.0`), tags (`@prod`) and semver ranges (`@^1.2`); ambiguous inputs are rejected. The only exception to store-allocated revisions is a privileged, internal-scope `import` operation used for server seeding and shadow writes, which accepts only the next expected revision or an idempotent replay (ADR-2).
+- **Fix three existing gaps before building on them:**
+  1. **Published versions are mutable today.** Re-registering `(path, version)` silently replaces the body (latest-op-wins fold, no guard in `CatalogStore::register`). Ingest also defaults every document without `metadata.version` to version 1.
+  2. **Two digests disagree.** The catalog's `content_sha256` hashes raw bytes. The server's `sha256:` digest hashes sorted-key JSON (noetl/server: `orchestrate-core/src/catalog.rs:73`).
+  3. **Paths are not namespaced by type.** `c1` is keyed by `path` alone, so a `tool` and a `playbook` at the same path would merge their version histories.
+- **Dependencies become first-class edges.** A new `RelationKind::DependsOn(DependencySpec)` carries a semver/digest constraint. Publish resolves the full dependency closure into an immutable, content-addressed `lock` entity. The lock is compatible with the CLI's `.noetl` bundle manifest (`playbooks[].digest`, `children[]`) and with the server's execution-time pins (`execution_catalog_pin`).
+- **Disambiguate the two plugin systems.** The CLI's `plugin://name@semver` refers to a signed YAML `.noetl` bundle (resource type `bundle`). The worker's `plugin: {path, version}` refers to a WASM module in `noetl.plugin_module` (resource type `wasm_module`). Today both are called "plugin"; the catalog keeps them as separate types with a shared trust model.
+- **Datasets and objects are catalogued as metadata-only pointers (ADR-1).** A record holds a locator URI from the server's allowlisted schemes, an immutable version or snapshot ID, a schema fingerprint, a credential **alias or `SecretRef`** (never a value) and lineage edges. It never holds rows, column lists or raw secrets, and pointer content is capped at 64 KiB. This sharpens the README's "two catalogs" rule rather than relaxing it: a pointer is noetl's own object, like the playbook that reads the data.
+- **Lineage reuses existing provenance.** `Provenance::Observed { execution_id }` already exists. New `Produces`/`Consumes` edges, observed from completion events whose `reference` envelope follows the reference-only result model, give produced-by/consumed-by queries through the existing `c2` reverse index.
+- **The integration boundary stays clean (ADR-3).** catalog-server remains a separate internal service. noetl/server is its client and stays the only public facade (noetl/ai-meta: `agents/rules/data-access-boundary.md`). No in-process linking of `catalog-store`, and no EHDB-library catalog. The server gains a flag-gated shadow dual-write and comparator (design spec phase P4) with explicit idempotency, reconciliation and failure semantics. Existing server `/api/catalog/register|list|resource|…` wire shapes do not change (AC10). New capabilities go under `/api/catalog/v2/*` on catalog-server.
+- **The 5-crate structure and EHDB boundary are kept.** Everything new in the domain model is EHDB-free in `catalog-model`. Only `catalog-store` grows EHDB code. No `catalog-client` crate is added: consumers own their HTTP client and reuse `catalog-model` DTOs.
+- **Schema changes roll out reader first, then writer.** Every persisted-format change ships first as a release that can read the new variants, with writes off behind a flag. The writer is enabled one release later, so a one-release rollback always works.
+- **The roadmap is 26 mandatory small PRs — PRs 1, 2, R, 4–25 and 22a — in 6 phases, with Phase 2 cut as two releases (2a reader, 2b writer).** PR 1 adds this design, with its accepted ADRs, as `design/unified-catalog.md` (docs-only, so no release). PR 2 adds characterization tests that pin today's gaps (`test:`, so no release). PR R is the mandatory release-pipeline change, which needs explicit owner approval (ADR-4) (ADR-4). PR 3 is folded into PR 1 and is not counted; it survives only as an optional future split of §8 into `design/adr/*.md`. Every `feat:`/`fix:`, schema, security, deploy and release step is an explicit owner-approval checkpoint.
+- **Release pipeline (ADR-4).** `release.yml` builds amd64 and arm64 images on GitHub runners, and the CI `image` job builds a Docker image on every PR; both predate the 2026-11-27 build-placement policy (noetl/ai-meta `agents/rules/build-placement.md`). The accepted direction is host-native builds (amd64 on the AMD box, MS-A2; arm64 on the Mac Studio via `~/.cargo-queue`, or on Spark) with GitHub keeping only the `rust` check and a lightweight smoke test. **This document does not change any workflow.** The workflow change is a separate, explicitly owner-approved PR that must land before any `feat:`/`fix:` PR (PR 4 onward) merges.
+- **Tenancy (ADR-5).** The namespace is the first path segment now, with canonicalized parsing and authorization; per-tenant store roots come later. No tenant field is added to `Entity`. Every path, including tools, bundles, locks and pointers, starts with its namespace (`<ns>/tools/<kind>`, `<ns>/bundles/<name>`, `<ns>/locks/<rest>`, `<ns>/datasets/…`). Builtin tool definitions live in a reserved, global, read-only `system` namespace.
+
+## 1. Gap analysis: noetl/catalog today vs current NoETL system needs
+
+Line references into noetl/catalog are against `f355b12`. References into other repos name the repo and use the commits listed in §9.
+
+| Need | Where it comes from (repo: file) | Catalog today | Gap |
+|---|---|---|---|
+| Immutable published versions | noetl/server CAS dedup `services/catalog_cas.rs`; noetl/ai-meta `docs/rfc/distributed-playbook-catalog.md` §3 | `CatalogStore::register` (`store.rs:155`) appends unconditionally. The fold is latest-op-wins per version, so re-registering `path@1` replaces it. Ingest uses `metadata.version` as an integer or `1` (`catalog-ingest/src/lib.rs:298-302`) | **Critical.** No immutability and no revision allocation; the caller picks the version. String versions like `"1.0"` (dynamic execution spec §6.1) collapse to 1 |
+| Canonical content digest shared with server | noetl/server `orchestrate-core/src/catalog.rs:73` (sha256 of sorted-key JSON, `sha256:` prefix); noetl/worker `PlaybookConfig.digest` under `NOETL_CATALOG_PINNING` | `content_sha256` = sha256 of raw bytes (`catalog_ingest::sha256_hex`, used by the `register_object` handler) | Two digest algorithms, so pinning by digest can't round-trip between server and catalog |
+| Reference grammar (`a/b@3`, `@latest`, `@sha256:`, URIs) | noetl/server `PlaybookRef`/`plan()` in `catalog_cas`; RFC §3.3 | An `(resource_type, path, version: Option<u32>)` entity reference only | No parser, no digest refs, no semver ranges |
+| Semver and tags/aliases (`latest`, `prod`) | noetl/cli bundle `Manifest.version` (semver, `src/bundle/mod.rs:60`); `plugin://name@<semver req>` (`src/bundle/plugin.rs:33`); noetl/docs `gui/catalog-ux.md` (tags, pins) | None. "Latest" means highest non-archived u32 | No semver, no movable tags, no tag history |
+| Lifecycle (draft/published/deprecated/yanked) | noetl/server soft-archive (`archived_at`); ephemeral TTL + `catalog.playbook.deregistered` (dynamic execution spec §6) | `EntityOpKind::Archived { at }` / `Restored` only (`ops.rs:32-35`) | No deprecate/yank, no TTL for synthetic ephemeral playbooks |
+| Playbook→playbook dependencies | noetl/tools `PlaybookConfig{path,catalog_id,version,digest,remote}` (`src/tools/playbook.rs:20`); spec child refs as `path`, `args.path`, `args.catalog_id` | `Invokes` edges extracted from `tool.kind: playbook\|playbooks` + `path` only (`catalog-extract/src/lib.rs:335-367`) | Misses `catalog_id`, `args.path`, `args.catalog_id`, `version`, `digest`, agent `tools[].playbook`, `noetl://<peer>/…` |
+| Playbook→tool / plugin dependencies | noetl/worker `wasm_config_to_ref` (`src/executor/command.rs:3424`), `plugin:{path,version,entry}`; `kind: Mcp` + `server: mcp/<path>` (`src/executor/mcp.rs`) | `uses_tool.<kind>` flag attributes | No edge to a specific WASM module or MCP resource, and no version constraint. `collect_playbook_facts` (`catalog-extract/src/lib.rs:407-460`) reads only a mapping-form `tool:` on each top-level step, so sequence-form tools are missed, and `tests/playbook_facts.rs` has no case for it |
+| Tool definitions and compatibility | noetl/server `ToolKind` (27 variants, gates, `retirement()`; `orchestrate-core/src/playbook.rs:50-105,128,396`); noetl/tools registry is string-keyed (`src/registry.rs:14`); noetl/docs `reference/tools/index.md` | `TOOL_KINDS`, a list of 25 (`constraints.rs:53`), which deliberately excludes `mcp` and `agent` as tool kinds (noetl/ai-meta#447); no tool entity | The list has no gating or retirement state and can drift from the server's `ToolKind`. No input schemas, no worker/server compatibility ranges. No tool manifest format exists anywhere in the fleet |
+| WASM modules | noetl/server `noetl.plugin_module(path,version,digest,media_type,bytes)`, `GET /api/internal/plugins/{path}`; noetl/worker `PluginKey{path,version,digest}` (`src/plugin.rs:193`); noetl/ehdb D9 `WasmStore` publish/bind/resolve (`crates/ehdb-l0/src/wasm.rs`) | Not modelled | No catalog record, capability declaration or digest verification. The worker trusts the server ETag and never hashes the bytes |
+| Signed bundles and trust | noetl/cli `noetl-bundle/1`, ML-DSA-87, `np-` publisher IDs, `Policy{Open,Trusted,DenyAll}` (`src/bundle/sign.rs:220,304`) | Not modelled | No publisher keys, signatures or trust policy. The server never receives bundles |
+| Lockfile / resolution | Not found anywhere: the CLI pins in-process only; the server pins per execution (`execution_catalog_pin`) | None | No publish-time lock, closure or cycle check |
+| Reverse deps / impact | Credential rotation (`uses_credential.*`) | `relations_to`, `resources_with_attribute` (full set + count) | Reverse queries are one hop only, with no transitive closure or version-aware impact |
+| Dataset/object pointers | ResultRef (dynamic tool-set spec §8.2, §9); noetl/tools `noetl-locator` `noetl://<tenant>/<project>/datasets/<path>@<v>`; noetl/server URI schemes (`orchestrate-core/src/catalog.rs:148`); `noetl.registry` kinds `dataset/model/eval/release` with `artifact_uri`, `lineage` (`src/db/queries/registry.rs`) | None. The README excludes business data | No pointer type, locator model or schema fingerprint |
+| Lineage | `noetl.registry.lineage` JSONB (unread); `parent_execution_id`/`child_execution_id` | `RelationKind::DerivesFrom` and `Provenance::Observed { execution_id }` exist (`relation.rs`) but nothing writes them | No producer/consumer edges and no ingestion of observed facts |
+| Secret references only | noetl/ai-meta `agents/rules/execution-model.md`; noetl/server `secret_material::scan`; noetl/ehdb `SecretRef::parse("provider://path#version")` (`crates/ehdb-l0/src/secret_ref.rs:18`); noetl/worker `src/scrub.rs` | Extraction skips mapping-form `auth` and templated aliases | A direct `POST /api/catalog/objects` with `content` can store inline secrets: no scan |
+| AuthZ | noetl/server `RequireInternalApiToken`; noetl/gateway admin-vs-user RBAC (`src/authorization.rs`) | One internal bearer token for writes; reads open. `catalog-api/src/lib.rs:27-29` says `by_attribute` is an exception, but the handler (`handlers.rs:625`) has no guard | No scopes. Doc and code disagree. Sensitive reverse reads are unauthenticated |
+| Multi-tenancy | noetl/gateway: none. noetl/ehdb `TenantId`/`NamespaceName` only in the reference lineage; `noetl-locator` has tenant/project | None | No namespace or tenant dimension |
+| Server integration | design spec AC10, P4/P5 | AC10 open. No server code links or calls the catalog | No client, dual-write or comparator. The server uses its own Postgres + CAS + shadow EHDB tier |
+| Provenance timestamp units | `Provenance::Extracted { at }` documented as epoch **micros** (`relation.rs:199-200`) | The API passes `as_secs()` (`handlers.rs:243-246`, `handlers.rs:825-828`) | Unit bug: stored values are seconds |
+| Single resource type per path | — | `c1` forward key = `path` | Collisions across types are possible |
+| EHDB currency | noetl/ehdb is at v0.17.1 | Pinned v0.15.1 (`Cargo.toml`, `ehdb-l0`/`ehdb-core`), shared with server/worker | Not a blocker. A bump must move together with server/worker (`FORMAT_VERSION` coupling) |
+
+## 2. Unified catalog domain model (catalog-model, EHDB-free)
+
+### 2.1 Principles
+
+1. **The generic core stays the storage contract.** `Entity`, `Attribute`, `Relation` and `ResourceType` remain the persisted shapes. A new `catalog_model::typed` module provides **typed facades** (`PlaybookVersion`, `ToolDef`, `WasmModule`, `Bundle`, `DatasetPointer`, `Lock`, …). Each facade has `fn to_parts(&self) -> Parts { entity, attributes, relations }` and `fn from_parts(..) -> Result<Self, ModelError>`. Facades are pure. The store never learns what a "playbook" is (README principle).
+2. **Persisted-format additions are additive and few.** The design adds exactly:
+   - one optional field `Entity.meta: Option<VersionMeta>`
+   - one new c1 op `EntityOpKind::Lifecycle { to: Lifecycle, at: i64, reason: Option<String>, actor: String }` (the only definition of this op; §3.2 and §6 refer to it)
+   - one optional audit field `actor: Option<String>` on the `EntityOp`, `AttributeOp` and `RelationOp` envelopes (`#[serde(default, skip_serializing_if = "Option::is_none")]`)
+   - three new `RelationKind` variants: `DependsOn`, `Produces`, `Consumes`
+   - one new `Provenance` variant: `Resolved`
+
+   Everything else is an attribute naming convention or a resource-type row.
+
+   **Every v2 op carries `actor`, in exactly one place.** `actor` comes from `X-NoETL-Actor`, defaulting to `token:<scope>` (§6). A `Lifecycle` op carries it in its own payload and leaves the envelope field absent. Every other op written by a v2 operation (publish/import `Registered` and its `TypeIndex` and synthetic rows, tag `Set`/`Unset`, dependency, lock, lineage and signature edges and attributes) carries it in the envelope `actor`. v1 writes leave the envelope field absent, so v1 records are unchanged on the wire. `at` is the op's own timestamp (epoch micros), as today.
+3. **Reserved attribute namespace.** Names starting with `sys.` are writable only through typed store methods; generic `set_attribute` refuses them. Examples: `sys.tag.<name>`, `sys.semver.<semver>`, `sys.at_uri.<urihash>`. Using reserved names means the existing `c3` reverse index answers "who carries tag prod" and "which pointer is at URI X" without a new dataset.
+
+### 2.2 Identity, references, digests
+
+```rust
+/// `<namespace>/<rest>`; the namespace is the first path segment (ADR-5).
+pub struct CatalogPath(String);            // canonical form only; case preserved; no '\u{1}' prefix; no '..'; ≤ 512 bytes
+pub struct Revision(pub u32);              // monotonic per path, allocated by the store; sole exception: internal-scope `import` (ADR-2); persisted as Entity.version
+pub struct Digest { pub alg: DigestAlg, pub hex: String }   // "sha256:<64 hex>"
+pub enum DigestAlg { Sha256 }
+
+pub enum VersionSelector {
+    Latest,                                 // newest Published, non-yanked
+    Revision(Revision),                     // a/b@3   (server-compatible)
+    Semver(semver::Version),                // a/b@1.4.2
+    Range(semver::VersionReq),              // a/b@^1.4
+    Tag(String),                            // a/b@prod
+    Digest(Digest),                         // a/b@sha256:… or bare sha256:… (bare: 409 ambiguous if >1 path matches)
+}
+pub struct CatalogRef {
+    pub resource_type: Option<String>,      // inferred from path when absent
+    pub path: Option<CatalogPath>,          // None only for bare-digest refs
+    pub selector: VersionSelector,
+    pub expect: Option<Digest>,             // trailing "#sha256:…" integrity assertion (RFC §3.3)
+}
+```
+
+**Invariants:**
+- `CatalogRef::parse` accepts a strict superset of the server's `PlaybookRef` grammar for catalog-local forms. `noetl://<instance>/…` and `gs://`/`db://`/… source URIs are parsed into `SourceRef` and passed to the server. They are never resolved by catalog-server, because peer import is a server concern.
+- **Selector classification is deterministic (ADR-2)** and depends only on the text after `@`:
+  - all decimal digits → `Revision` (so `@3` is always revision 3, never semver `3.0.0`);
+  - `sha256:<64 hex>` → `Digest`;
+  - a full `MAJOR.MINOR.PATCH[-pre][+build]` → `Semver`;
+  - a string starting with a comparator (`^`, `~`, `=`, `<`, `>`, `*`) → `Range`;
+  - `latest` → `Latest`;
+  - otherwise a tag name matching `[a-z][a-z0-9._-]*`.
+  Anything else, including partial versions such as `2.0` or `1.4`, is **rejected as ambiguous** with a hint (`@2` for a revision, `@2.0.0` for an exact semver, `@^2.0` for a range). Tag names that would classify as any other selector are refused at tag creation, so one input string never has two meanings.
+- When several candidates match one selector, the winner is fixed: `Range` picks the highest matching semver among `Published`/`Deprecated` revisions; `Latest` picks the highest `Published` revision. When a ref carries both a selector and `expect`, the selected revision must match the expected digest or resolution fails; it never falls back.
+- `Range` and `Latest` never select `Yanked` or `Draft` revisions.
+- `Revision` and `Digest` resolve every `Draft`, `Published`, `Deprecated` and `Yanked` revision, so existing pins and locks keep working after a yank.
+- **Legacy archived (v1 `Archived`, not `Restored`) revisions are not resolvable by any selector**, including `Revision` and `Digest`. This is the deliberate difference from `Yanked`. An archived revision stays reachable only by entity ID (the existing v1 semantics) and is shown in v2 views with its own `archived` flag, never as `Yanked` (§2.3).
+- **Digest references are scoped by path.** Dedup is per path (§2.3), but the `\u{1}digest/<sha256hex>` index in `c1` is global: its rows are keyed `(path, revision)` and folded per path, so one digest can map to one revision at each of several paths. `a/b@sha256:…` resolves within `a/b` only. A bare `sha256:…` reference resolves only when the digest matches exactly one path; if it matches more than one, resolution is rejected as `409 ambiguous` with the candidate paths listed, and the caller must qualify it as `path@sha256:…`.
+- **Every path starts with its namespace (ADR-5)**, and the resource-type segment, when a type uses one, comes second: `<ns>/tools/<kind>`, `<ns>/bundles/<name>`, `<ns>/locks/<rest>`, `<ns>/datasets/<…>`. The namespace `system` is **reserved, global and read-only**: it holds builtin and seeded definitions (builtin `ToolDef` rows, system WASM modules such as `system/orchestrate`), is readable from every namespace, and is writable only by internal-scope seeding, never by `publish`.
+- `canonical_digest(yaml) -> Digest` must be byte-identical to noetl/server `orchestrate-core/src/catalog.rs:73`. **ASSUMPTION:** that function's exact rules for YAML→JSON number and string normalization are not re-derived here. PR 4 imports the server's test vectors as fixtures, and the parity test is the contract.
+- `content_sha256` (raw bytes) is kept: it is AC9's body-less identity. `meta.canonical_digest` is added next to it, and the two are never conflated.
+
+### 2.3 Version metadata and lifecycle
+
+```rust
+pub struct VersionMeta {                     // Entity.meta, #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semver: Option<semver::Version>,     // unique per path; immutable once set (ADR-2)
+    pub canonical_digest: Digest,            // server-compatible
+    pub manifest_digest: Option<Digest>,     // bundle manifest sha256 (= bundle id) when published from a .noetl
+    pub media_type: String,                  // "application/vnd.noetl.playbook+yaml", ".bundle", ".wasm", ".lock+json", ".pointer+json"
+    pub api_version: Option<String>,         // "noetl.io/v2" (schema spec §17.1)
+    pub publisher: Option<PublisherId>,      // "np-<32 hex>" (noetl/cli sign.rs) when signed
+    pub lock: Option<Digest>,                // the lock entity this version was published with
+    pub ttl_until: Option<i64>,              // epoch micros; synthetic/ephemeral playbooks (dynamic execution spec §6)
+    pub source: Option<String>,              // "git:<repo>@<sha>:<path>" | "bundle:<id>" | "api" | "synth:<execution_id>"
+}
+pub enum Lifecycle { Draft, Published, Deprecated { replacement: Option<CatalogRef> }, Yanked { reason: String } }
+```
+
+**Invariants:**
+- The content of `(path, revision)` is immutable once written.
+- A second publish of identical `canonical_digest` **at the same path** returns the existing revision (idempotency, matching the server's CAS dedup). A different digest gets the next revision. Dedup never crosses paths: the same content published at two paths gets a revision at each (see the digest-index rule in §2.2).
+- A semver label is set at most once per revision and is unique per path. Publishing a semver already bound to a different digest is refused, never re-pointed.
+- Lifecycle transitions are `Draft → Published → Deprecated → Yanked`, plus `Published → Yanked` and `Deprecated → Published`.
+- `Yanked` is **terminal**: no lifecycle transition leaves it, and no op undoes it. A yanked version that must come back is republished as a new revision.
+- `Archived` remains the legacy soft-delete. It is **not** a `Lifecycle` state and is never shown as `Yanked`: v2 views display it as a distinct `archived: true` flag (with `archived_at`) next to the revision's lifecycle. Unlike a yanked revision, an archived revision is not resolvable by any selector (§2.2). The legacy `Restored` op applies **only** to legacy archives (a v1 `Archived` record); it never reverses a `Lifecycle{Yanked}` op, and the store refuses `Restored` on a revision whose latest lifecycle op is `Yanked`.
+
+### 2.4 Playbooks and their execution contract
+
+```rust
+pub struct PlaybookVersion {
+    pub path: CatalogPath, pub revision: Revision, pub meta: VersionMeta, pub lifecycle: Lifecycle,
+    pub params: Option<JsonSchemaRef>,       // workload/args schema; derived (types of workload defaults) or declared
+    pub outputs: Option<JsonSchemaRef>,      // result contract when declared
+    pub contract: ExecutionContract,
+    pub labels: BTreeMap<String, String>,    // metadata.labels (already extracted as `labels.*`)
+}
+pub struct ExecutionContract {
+    pub tool_kinds: BTreeSet<String>,        // what the server will admit (ToolKind spelling)
+    pub gated_kinds: BTreeSet<String>,       // subset needing NOETL_TOOL_KIND_MCP / _AGENT
+    pub credentials: BTreeSet<CredentialAlias>,
+    pub executable: bool,                    // from ResourceType
+    pub min_server: Option<semver::VersionReq>,   // e.g. orchestrate-core grammar digest / server version
+    pub exposes: Vec<Exposure>,              // metadata.expose.mcp / .agent
+}
+pub struct JsonSchemaRef { pub digest: Digest, pub inline: Option<serde_json::Value> }
+```
+
+`params`, `outputs` and `contract` are derived at extraction and stored as `sys.contract.*` attributes. A large schema body is held as the content of a small `schema` entity referenced by `Ref`.
+
+**Contract schemas are not business-data schemas.** `JsonSchemaRef` and `schema` entities hold **contract schemas** only: the JSON Schema of a playbook's inputs/outputs or a tool's config/input/output. These describe noetl's own objects and are ordinary catalog content, like the playbook YAML they are derived from, so an inline body or a `schema` entity is allowed. ADR-1's "no schema bodies" rule is scoped to **dataset/object pointer schemas** (the shape of business data behind a `dataset`/`artifact`/`model` pointer), which are held only as a `SchemaFingerprint` (§2.7). A `schema` entity must never hold a business-data schema, and a pointer must never reference a `schema` entity for its data shape.
+
+These facts are not authoritative for admission: the server stays authoritative (spec "8.3 Server responsibilities").
+
+### 2.5 Tools, MCP and plugins
+
+```rust
+pub struct ToolDef {                         // resource_type "tool", path "<ns>/tools/<kind>"; builtins at "system/tools/<kind>"
+    pub kind: String,                        // "http" | "postgres" | … (ToolKind serde spelling)
+    pub admission: Admission,                // Enabled | Gated{env: String} | Retired{since: String}
+    pub runtime: ToolRuntime,
+    pub config_schema: Option<JsonSchemaRef>,// from the /api/dsl/schema generated grammar
+    pub input_schema: Option<JsonSchemaRef>, // agent/mcp tools carry one today
+    pub output_schema: Option<JsonSchemaRef>,
+    pub capabilities: Vec<Capability>,
+    pub compat: Compat,
+}
+pub enum ToolRuntime { Builtin, Http, Postgres, DuckDb, Python, Mcp { server: CatalogRef }, Cli, Container { image_digest: Option<Digest> },
+                       Wasm { module: CatalogRef }, Subprocess, Agent }
+pub enum Capability { NetHost(String), EventPublish, ResultPut, ObjectPut, Credential(CredentialAlias), FsRead(String), Env(String) }
+pub struct Compat { pub server: Option<semver::VersionReq>, pub worker: Option<semver::VersionReq>, pub noetl_tools: Option<semver::VersionReq> }
+
+pub struct WasmModule {                      // resource_type "wasm_module", path = plugin path e.g. "system/orchestrate"
+    pub entry_points: Vec<String>,           // "run", "run_state"
+    pub target: String,                      // "wasm32-wasip1" | "wasm32-unknown-unknown"
+    pub abi: String,                         // "noetl-core-abi/1": alloc/run(ptr,len)->i64, imports noetl::{emit,event_publish,result_put,object_put}
+    pub capabilities: Vec<Capability>,       // declared; today the worker grants all four imports
+    pub byte_len: u64,                       // bytes live in server noetl.plugin_module, never in the catalog
+    pub location: Locator,                   // e.g. noetl://…/plugins/<path>@<rev> or ehdb d9
+}
+pub struct Bundle {                          // resource_type "bundle", path "<ns>/bundles/<name>"
+    pub format: String,                      // "noetl-bundle/1"
+    pub entry: String, pub noetl_min: semver::Version,
+    pub playbooks: Vec<BundlePlaybook>,      // {path, digest, children}
+    pub capabilities: BundleCaps,            // {tools, hosts}
+    pub signature: Option<SignatureRef>,
+}
+pub struct McpServer { pub url_ref: CredentialedUrl, pub tools: Vec<McpToolDecl> }  // resource_type "mcp" (existing type)
+```
+
+**Invariants:**
+- A resource type is not a tool kind (noetl/ai-meta#447). The catalog's `tool` type describes a kind; it never makes a kind admissible.
+- `ToolDef` rows for builtins are seeded from the server's `GET /api/dsl/tools` into the reserved `system` namespace (`system/tools/<kind>`) and are read-only mirrors. A namespace may publish its own non-builtin tool definitions under `<ns>/tools/<kind>`, but never one whose `kind` shadows a `system` builtin.
+- Bundle `plugin://name@req` resolves only among `bundle` entities. Worker `plugin:{path,version}` resolves only among `wasm_module` entities.
+- A `wasm_module` version without a `canonical_digest` of its bytes can't be published.
+
+### 2.6 Dependencies, resolution and locks
+
+```rust
+pub struct DependencySpec {                  // payload of RelationKind::DependsOn
+    pub constraint: Constraint,              // what the source said
+    pub role: DepRole,                       // ChildPlaybook | WasmPlugin | McpServer | AgentTool | Bundle | Dataset | Credential | ToolKind
+    pub optional: bool,
+    pub templated: bool,                     // `{{ ctx.selected_playbook }}`: recorded, never resolved
+    pub via: String,                         // "workflow step \"s\", tool \"t1\"" (existing catalog_extract::Via::location)
+}
+pub enum Constraint { Any, Revision(u32), Semver(semver::VersionReq), Tag(String), Digest(Digest) }
+
+pub struct Lock {                            // resource_type "lock", path "<ns>/locks/<root path without its ns>", ns = root's namespace; content = canonical JSON
+    pub format: String,                      // "noetl-lock/1"
+    pub root: Pinned,
+    pub entries: Vec<LockEntry>,             // topologically sorted, root last
+    pub unresolvable: Vec<UnresolvedDep>,    // sorted by (required_by, location); empty when the closure is complete
+    pub resolved_at: i64, pub resolver: String,   // catalog-model version (MODEL_VERSION)
+}
+pub struct Pinned { pub resource_type: String, pub path: CatalogPath, pub revision: Revision, pub digest: Digest }
+pub struct LockEntry { pub pin: Pinned, pub required_by: Vec<CatalogPath>, pub constraint: Constraint }
+pub struct UnresolvedDep {
+    pub required_by: Pinned,                 // the version that declares the dependency
+    pub constraint: String,                  // the source constraint text as written, e.g. "{{ ctx.selected_playbook }}"
+    pub location: String,                    // DependencySpec.via, e.g. "workflow step \"s\", tool \"t1\""
+    pub reason: UnresolvedReason,
+}
+pub enum UnresolvedReason { Templated, OptionalMissing, RemotePeer /* noetl://<peer>/… */ }
+```
+
+**Invariants:**
+- Each declared edge is stored unpinned, with its constraint, and with `Provenance::Extracted` or `Declared`. This keeps today's "an unpinned reference is not silently pinned" rule.
+- Resolution writes a **second** edge to the pinned target with `Provenance::Resolved { at, lock: Digest }`. Edge identity already includes the target version (`RelationOp::edge_key`, `ops.rs:221`), so both edges coexist.
+- `DependsOn` closures must be acyclic. Publishing refuses a cycle and reports the path.
+- `Invokes` cycles, meaning recursive playbooks, are allowed but reported. `Relation::is_self_edge` (`relation.rs:246`) is already deliberately permissive.
+- Templated or dynamic refs (`args.catalog_id: "{{ … }}"`) are `templated: true` and excluded from the closure. They are listed in `Lock.unresolvable` with the source constraint, its location and the reason, so a lock never claims more completeness than it has. A required (non-optional) dependency that is not templated and fails to resolve refuses the publish; it is never moved to `unresolvable`.
+- Lock content is canonical JSON. The lock's digest equals its `content_sha256`, so it is content-addressed and deduplicates automatically.
+
+### 2.7 Pointers to datasets, objects and artifacts (ADR-1)
+
+```rust
+pub struct DatasetPointer {                  // resource_type "dataset" | "artifact" | "model"
+    pub locator: Locator,
+    pub version_id: Option<String>,          // S3 versionId / GCS generation / Iceberg snapshot-id / EHDB op_seq / table watermark
+    pub content_digest: Option<Digest>,      // when immutable (objects, result refs)
+    pub schema: Option<SchemaFingerprint>,
+    pub media_type: Option<String>,          // application/vnd.apache.arrow.file, application/json, …
+    pub auth: Option<CredentialRef>,         // reference only
+    pub freshness: Freshness,
+    pub scope: Option<String>,               // step | execution | workflow | permanent (result_storage.md)
+}
+pub enum Locator {                           // normalized; credentials in authority are refused (server rule)
+    Noetl(String),        // noetl://<tenant>/<project>/<datasets|results|models>/<path>[@v]  (noetl-locator)
+    Gs(String), S3(String), Az(String), MinioHttp(String), R2(String),
+    Https(String), Db { alias: CredentialAlias, schema: String, table: String },   // db://<alias>/<schema>.<table>
+    Ehdb(String),         // ehdb://catalog/<id> | ehdb d9/d5 object key
+    File(String),         // dev only; refused by policy in non-dev namespaces
+    Iceberg { catalog: String, namespace: String, table: String },    // ASSUMPTION: new scheme; not in the server allowlist yet
+    Nats { bucket: String, key: String },                              // ResultRef type "nats"
+}
+pub struct SchemaFingerprint { pub digest: Digest, pub format: String /* arrow|jsonschema|sql-ddl-digest */, pub columns: Option<u32> }
+pub enum CredentialRef { Alias(CredentialAlias), Secret(String /* provider://path#version, EHDB SecretRef grammar */) }
+pub struct Freshness { pub ttl_micros: Option<i64>, pub expires_at: Option<i64>, pub observed_at: Option<i64>, pub sla: Option<String> }
+```
+
+**Invariants:**
+- **Metadata only (ADR-1).** No payload, no rows, no schema bodies and no column names of the pointed-to data go into EHDB. A pointer's data schema is represented only by its fingerprint digest and an optional column *count*. (Contract schemas of playbooks and tools are a separate thing; see §2.4.) Pointer content is capped at 64 KiB.
+- A `Locator` string must pass `refuse_inline_credentials()`, which rejects userinfo, `token=`/`sig=`/`X-Amz-Signature` query keys and PEM markers. This mirrors EHDB `SecretRef::parse` heuristics and the server's URI authority rule.
+- `CredentialRef` is a non-secret reference (an alias or `provider://path#version`). Resolving it to a value is never a catalog operation, and reading which pointers use a given credential is a `read-sensitive` query (§6).
+- `sys.at_uri.<sha256(normalized locator)>` gives reverse lookup by URI.
+- A pointer version with a `content_digest` is immutable. A mutable table pointer is a series of revisions, each with a `version_id` watermark.
+
+**Lineage** uses `RelationKind::Produces` (execution-owning playbook version → pointer version) and `Consumes` (playbook version → pointer, constraint optional). Provenance is `Declared`/`Extracted` (from YAML) or `Observed { execution_id }` (from events).
+
+### 2.8 Publishers, signatures, trust
+
+```rust
+pub struct PublisherKey { pub id: PublisherId, pub alg: String /* "ML-DSA-87" */, pub public_key_b64: String, pub status: KeyStatus }
+pub enum KeyStatus { Active, Revoked { at: i64, reason: String } }   // revocation does not exist in the CLI today
+pub struct SignatureRef { pub publisher: PublisherId, pub context: String /* "noetl-bundle/v1" */, pub over: Digest /* manifest */, pub sig_b64: String }
+pub struct TrustPolicy { pub namespace: String, pub mode: TrustMode }  // mirrors the CLI Policy
+pub enum TrustMode { Open, Trusted(Vec<PublisherId>), DenyAll }
+```
+
+**Invariants:**
+- `PublisherId` = `"np-" + hex(sha256(pk))[..32]`, which is self-certifying and identical to noetl/cli `src/bundle/sign.rs`.
+- The catalog stores only public keys.
+- A signed bundle version is published only if its signature verifies and the namespace's `TrustPolicy` admits the publisher.
+- **Where trust comes from, by phase.** PR 5 adds `PublisherKey` and `TrustPolicy` as in-memory typed facades only (no verification, no loading, no persistence). PR 18 adds signature verification and enforces the policy at `bundle:` ingest, loading keys and per-namespace policies from a static config file (`CATALOG_TRUST_CONFIG`). A missing or unreadable file means `DenyAll`. PR 20 adds persisted administration (`publisher_key` entities, a per-namespace `trust_policy` record, and the `/keys` and `/trust` admin endpoints). From then on the persisted state is authoritative, and the config file only seeds it once into an empty store. Signature enforcement therefore never runs without a trust source.
+
+### 2.9 Entity diagram
+
+```mermaid
+classDiagram
+    class ResourceType {
+      +String name
+      +bool executable
+      +bool catalogued
+      +Option supertype
+    }
+    class Entity {
+      +String resource_type
+      +String path
+      +u32 version (revision)
+      +i64 entity_id
+      +String content_sha256
+      +Option meta
+      +Option archived_at
+    }
+    class VersionMeta {
+      +Option semver
+      +Digest canonical_digest
+      +Option manifest_digest
+      +String media_type
+      +Option publisher
+      +Option lock
+      +Option ttl_until
+    }
+    class Attribute {
+      +i64 entity_id
+      +String name
+      +AttributeValue value
+    }
+    class Relation {
+      +EntityRef from
+      +EntityRef to
+      +RelationKind kind
+      +Provenance discovered_by
+    }
+    class DependencySpec {
+      +Constraint constraint
+      +DepRole role
+      +bool optional
+      +bool templated
+    }
+    class PlaybookVersion
+    class ToolDef
+    class WasmModule
+    class Bundle
+    class DatasetPointer
+    class Lock
+    class PublisherKey
+    class TrustPolicy
+    ResourceType "1" --> "*" Entity : types
+    Entity "1" --> "0..1" VersionMeta : meta
+    Entity "1" --> "*" Attribute : describes
+    Entity "1" --> "*" Relation : from
+    Relation --> DependencySpec : DependsOn payload
+    PlaybookVersion ..|> Entity : facade
+    ToolDef ..|> Entity : facade
+    WasmModule ..|> Entity : facade
+    Bundle ..|> Entity : facade
+    DatasetPointer ..|> Entity : facade
+    Lock ..|> Entity : facade
+    PublisherKey ..|> Entity : facade
+    TrustPolicy ..|> Entity : facade
+    PlaybookVersion --> PlaybookVersion : Invokes / DependsOn
+    PlaybookVersion --> WasmModule : DependsOn
+    PlaybookVersion --> ToolDef : Requires
+    PlaybookVersion --> DatasetPointer : Consumes / Produces
+    Bundle --> PlaybookVersion : contains
+    Bundle --> PublisherKey : signed by
+    PlaybookVersion --> Lock : published with
+    TrustPolicy --> PublisherKey : admits
+```
+
+## 3. Event-sourced storage and schema design (catalog-store on EHDB)
+
+### 3.1 Datasets: still four (AC3 holds)
+
+| Dataset | Forward key | Existing synthetic keys | **New** synthetic keys (same sentinel scheme, `\u{1}`) |
+|---|---|---|---|
+| `c1_catalog_entity` | `path` | `\u{1}type/<kind>` | `\u{1}digest/<sha256hex>` → rows keyed `(path, revision)`, folded per path (global; §2.2); `\u{1}semver/<path>\u{1f}<semver>` → revision |
+| `c2_catalog_relation` | `from_path` | `\u{1}to/<path>` | none: `DependsOn`/`Produces`/`Consumes` reuse forward and reverse edges |
+| `c3_catalog_attribute` | `path` | `\u{1}attr/<name>` | none: tags (`sys.tag.*`), URI index (`sys.at_uri.*`) and contract facts reuse the reverse attribute index |
+| `c4_catalog_type` | type name | `\u{1}alltypes` | none: new types are rows |
+
+The `ac3_dataset_count_is_fixed` test stays green.
+
+The `c2` reverse key space currently has no guard: `assert_relation` (`store.rs:423`) doesn't refuse a `from_path` inside the `\u{1}to/` namespace, as [Architecture](../docs/wiki/Architecture.md) already records. PR 9 is planned to add that guard.
+
+### 3.2 Domain events → store ops
+
+External event names follow the server's dotted style (`catalog.registered`, `execution.catalog_snapshot`). They are what `/api/catalog/v2` returns in audit views and what the server shadow log may mirror.
+
+| Domain event | Payload (fields) | Store op(s) |
+|---|---|---|
+| `catalog.registered` (existing) | resource_type, path, revision, entity_id, content_sha256, meta? | c1 `Registered(Entity)` + `TypeIndex` (+ `\u{1}digest`, `\u{1}semver` rows when meta present) |
+| `catalog.archived` / `catalog.restored` (existing) | path, revision, at | c1 `Archived{at}` / `Restored` |
+| `catalog.version.lifecycle_changed` | path, revision, from, to, reason, actor, at | c1 **new** `Lifecycle{to, at, reason, actor}` (§2.1) |
+| `catalog.tag.moved` | path, tag, from_revision?, to_revision, actor, at | c3 `Set(sys.tag.<tag> = Ref(pinned))` + reverse row; history = the c3 log itself |
+| `catalog.tag.removed` | path, tag, actor, at | c3 `Unset` + reverse tombstone |
+| `catalog.dependency.declared` | from (pinned), to (unpinned), DependencySpec, provenance | c2 `Asserted(Relation{kind: DependsOn})` + `ReverseEdge` |
+| `catalog.lock.recorded` | root pin, lock digest, entries count | c1 `Registered(lock entity)` + c2 `Asserted(... Provenance::Resolved)` per entry |
+| `catalog.pointer.registered` | pointer facade fields | c1 `Registered` (type dataset/artifact/model) + c3 `sys.at_uri.*`, `sys.schema.digest` |
+| `catalog.lineage.observed` | execution_id, playbook pin, pointer pin, direction | c2 `Asserted(Produces\|Consumes, Observed{execution_id})` |
+| `catalog.signature.attached` | path, revision, SignatureRef, verified_at | c3 `Set(sys.sig.<publisher>)` (Json, opaque) + c2 `Requires → publisher_key` |
+| `catalog.key.revoked` | publisher id, reason | c1 `Lifecycle{to: Yanked{reason}, at, reason, actor}` on the `publisher_key` entity |
+| `catalog.playbook.deregistered` (spec) | path, revision, reason "ttl" | c1 `Lifecycle{to: Yanked{reason:"ttl"}, at, reason:"ttl", actor:"system:ttl-reaper"}` written by the tick reaper |
+
+Aggregate and stream layout are unchanged: one logical stream per `path` in each dataset, partitioned by `index_key` (store `shard_count = 1`, single writer).
+
+**Read rules:**
+- Every multi-record key is folded with `fold_latest_by` keyed by the true identity: per revision in c1, `(name, lang)` in c3, `edge_key()` in c2.
+- Results are never taken with `.last()`, which keeps the "1 of 49" lesson.
+- Every new read returns `{count, complete: true, items}`.
+
+### 3.3 Projections and indices (all folds, no new storage)
+
+| Query | Projection |
+|---|---|
+| resolve by ref | c1 forward fold per revision + Lifecycle (archived revisions excluded); `\u{1}digest` folded per path, filtered to the ref's path, or for a bare digest required to match exactly one path (else `409 ambiguous`); `\u{1}semver`; c3 `sys.tag.*` on path |
+| list by type | existing `\u{1}type/<kind>` |
+| tags of a path / paths with tag | c3 forward / `\u{1}attr/sys.tag.<tag>` |
+| dependency closure | BFS over c2 forward edges `DependsOn`/`Invokes` (pinned edges for a lock, unpinned for "as declared") |
+| reverse deps / impact | BFS over `\u{1}to/<path>` reverse edges; version-aware filter in memory |
+| pointer by URI | `\u{1}attr/sys.at_uri.<hash>` |
+| lineage (produced-by / consumed-by) | c2 reverse edges on the pointer path filtered by `Produces`/`Consumes` |
+
+Closure sizes are small: about 1,600 resources are expected (comment in `store.rs`). In-memory BFS over the folds is therefore acceptable, and depth is capped (default 32) with an explicit `truncated` flag. **No cached projection is introduced**, because of the read-your-writes problem with TTL caches ([design spec §7](catalog-model.md#7-read-your-writes), noetl/server `catalog_read.rs`).
+
+### 3.4 Idempotency and concurrency
+
+- EHDB `ehdb-l0` has no expected-version append, and only D1 has dedupe (noetl/ehdb `crates/ehdb-l0/src/dataset.rs:194`). Catalog writes are therefore serialized behind the existing API mutex (`SharedRepository = Arc<Mutex<…>>` in `catalog-api/src/lib.rs`), and the following check-then-append steps are atomic under that single writer:
+  - **publish**: if `\u{1}digest/<d>`, folded per path, has a row for **this** path, return that revision. Rows for other paths are ignored (dedup is per path). Otherwise allocate `max(revision)+1` and append a `\u{1}digest/<d>` row keyed `(path, revision)`.
+  - **import** (internal scope only, ADR-2 exception): the caller supplies `revision`. It is accepted only if `revision == max(revision)+1` (the next expected one), or if `(path, revision)` already exists with the same `canonical_digest` (idempotent replay, returns `deduplicated: true`). The same revision with a different digest is refused (`already exists:`), and a gap (`revision > max+1`) is refused with the expected revision in the error, so the caller can back-fill in order.
+  - **tag move**: the request carries `expected: Option<Revision>`, and a mismatch returns a `409`-style `InvalidState`. This is compare-and-swap under the mutex.
+  - **lifecycle**: only legal transitions are accepted (§2.3).
+- An optional `Idempotency-Key` header on v2 writes is held in a bounded in-memory map. It is a convenience only: content-digest dedup is the real guarantee.
+- **Crash ordering keeps today's rule:** the forward row is written first, then the synthetic rows. A repair pass in `tick()` re-derives missing `\u{1}digest`/`\u{1}semver` rows from forward rows, and the repair is idempotent.
+
+### 3.5 Schema evolution and upcasting
+
+- Records use `deny_unknown_fields` and tagged enums. **An old binary can't read a new variant or field.** Rollout therefore follows a fixed rule:
+  - **Earlier reader step (Phase 1 release, PR 6):** the relation/provenance reader types ship first: `RelationKind::{DependsOn, Produces, Consumes}`, `Provenance::Resolved` and the optional `RelationOp.actor` envelope field (§2.1) become deserializable, and the store refuses to write them unless `CATALOG_V2_WRITES=on`. Phase 1 itself does not require that release to have reached every environment.
+  - **Release N (Phase 2a reader, PR 11):** adds the remaining reader types: `Entity.meta` with `#[serde(default)]`, `EntityOpKind::Lifecycle` and the optional `EntityOp.actor` / `AttributeOp.actor` envelope fields. Writes stay disabled behind `CATALOG_V2_WRITES=off`. Release N is the **first release that can read every persisted v2 variant**, and the Phase 2a exit criterion (§7) requires it to have run in every environment that shares the store root. So release N is the first point at which reading persisted v2 records is guaranteed everywhere, and it is the rollback floor once v2 writes are on.
+  - **Release N+1 (Phase 2b writer):** flips the default only after N has run in every environment that shares the store root.
+- **Upcasting is read-time only.** v1.0.x `Registered` records without `meta` are presented in v2 views as `Lifecycle::Published`, with `canonical_digest` computed lazily from `content` when present. Otherwise the digest is absent and marked `digest_status: "legacy-raw-only"`. Nothing is rewritten in place, so the log stays append-only.
+- Tests: a frozen v1.0.1 store fixture (produced in the style of `tests/reopen_durability.rs`) must reopen and fold identically under every new release. A "v1 reader rejects v2 record" test documents the rollback limit explicitly.
+- `FORMAT_VERSION` (EHDB) is untouched. The EHDB pin stays at v0.15.1. Moving to v0.17.1 is a separate, owner-approved, fleet-coordinated change.
+
+### 3.6 Migration from v1.0.x data and from the server
+
+1. **In-place catalog data:** nothing to migrate (upcast on read).
+2. **Seed from server:** a one-shot `catalog ingest --source server-export:<file>` reads a server export with `path, version, kind, content, digest, archived_at`. It writes through the internal-scope **`import`** operation (ADR-2 exception, §3.4) with `revision = server version`, so `catalog_id`↔`(path, revision)` parity holds, and records `meta.source = "server:<catalog_id>"`. Rows are imported per path in ascending version order. Server version gaps (for example a deleted row) are refused by `import`, never silently filled; they are listed in the seeding report and surfaced as divergence by the PR 22 comparator. Seeding never uses `publish`, which would allocate its own revisions. **ASSUMPTION:** no server export endpoint exists today. The noetl/server `catalog-log/backfill` route exists (`src/handlers/catalog_log.rs`), and the export would be produced through it or by a read-only SQL dump run by the owner.
+3. **`noetl.registry` (dataset/model/eval/release + lineage)** is **not** migrated in this roadmap, consistent with [design spec §9](catalog-model.md#9-the-noetlregistry-question). The `dataset`/`model` resource types are shaped so that a later import is a mapping: `artifact_uri` becomes a `Locator`, and `lineage` becomes `DerivesFrom` edges.
+
+### 3.7 Owner approval needed
+
+- Every persisted-format change: PRs 6, 11, 12, 13, 14, 15.
+- The two behavior-tightening fixes: immutability (PR 9) and single type per path (PR 10).
+- Seeding production data.
+- Any EHDB pin move.
+
+## 4. Extraction, ingest and API surface (catalog-extract, catalog-ingest, catalog-api)
+
+### 4.1 Automatic extraction (catalog-extract, EHDB-free)
+
+`find_references` and `find_attributes` keep their shape, and "extraction never gates registration" stays. New arms and fixes:
+
+| Source construct | Emits |
+|---|---|
+| `tool.kind: playbook` with `path` \| `catalog_id` \| `args.path` \| `args.catalog_id`, plus optional `version`, `digest`, `remote` | `DependsOn{role: ChildPlaybook, constraint: Revision/Digest/Any, templated}` (+ keep `Invokes` for compatibility) |
+| `tool.kind: wasm` with `plugin: {path, version, entry}` | `DependsOn{role: WasmPlugin, constraint: Revision(version)}` → `wasm_module:<path>` |
+| `tool.kind: mcp` with `server: mcp/<path>`; `kind: Mcp` docs with `spec.tools[].playbook` | `DependsOn{role: McpServer}`; `mcp → playbook` `Invokes` |
+| `kind: agent` / `tool.kind: agent` `tools[]` with `playbook:` or `mcp:` | `DependsOn{role: AgentTool}` |
+| `auth: <alias>` at any depth (mapping **and** sequence tools, nested `task_sequence`, `workbook[]`) | `uses_credential.<alias>` (fix) + `Requires → credential:<alias>` |
+| `keychain[]` (`KeychainDef{name, credential, provider…}`) | `Requires → credential:<credential>`; never the map values |
+| tool configs with locator-shaped strings (`gs://`, `s3://`, `db://`, `noetl://…/datasets/…`): `script.source`, `python.source`, `transfer.source/target`, `result.store` | `Consumes` / `Produces` with `Provenance::Extracted`, only when literal (not templated) |
+| `apiVersion`, `workload` defaults, `metadata.expose`, `metadata.catalog.hot_reload` | `sys.contract.*`, `params` schema (inferred, flagged `inferred: true`) |
+| `.noetl` `manifest.json` (`noetl-bundle/1`) | bundle facade, `playbooks[].digest` → `DependsOn{Digest}`, `children[]` → lock entries, `capabilities` |
+
+Fixes:
+- `collect_playbook_facts` must read sequence-form `tool:` and nested steps. Today it reads only a mapping-form `tool:` on top-level steps (`catalog-extract/src/lib.rs:407-460`).
+- `extracted_at` must be micros.
+
+### 4.2 Ingest sources
+
+- `dir:` and `git:<repo>@<ref>` stay, with accounting: `scanned = registered + skipped`.
+- **New `bundle:<file.noetl>`:** the bundle is verified with canonical ustar reading and ML-DSA-87 against a trust policy. Its contained playbooks are registered with `meta.manifest_digest`, and a lock is recorded.
+- **New `server-export:`**, see §3.6.
+- The **revision is allocated by the store** (publish semantics) for every source except `server-export:`, which uses the internal-scope `import` (ADR-2 exception, §3.6). `metadata.version` is read only as a semver candidate when it parses as full semver. A non-semver `metadata.version` is kept as the attribute `labels.metadata_version` and never becomes the revision.
+- **Security:** `POST /api/catalog/ingest` currently reads arbitrary server-local paths (`dir:`) and git repos on the catalog host. In v2 the allowed roots are restricted by `CATALOG_INGEST_ROOTS`, with `refuse-all` as the default. This is a security change and needs owner approval (PR 21).
+
+### 4.3 Endpoint table (catalog-server, additive v2; v1 routes unchanged)
+
+| Method | Path | Purpose | Consumer | Auth scope |
+|---|---|---|---|---|
+| POST | `/api/catalog/v2/resolve` | `{ref, as_of?}` → `{pin: {type,path,revision,digest}, lifecycle, reason}` | server (execute, pinning), cli via server | read |
+| POST | `/api/catalog/v2/resolve/batch` | many refs → pins (lock time) | server, cli | read |
+| POST | `/api/catalog/v2/publish` | `{resource_type, path, content(b64), semver?, lifecycle?: draft\|published, expect_digest?}` → store-allocated revision + digest + `deduplicated` (a caller-supplied revision is refused) | cli (via server) | publish |
+| POST | `/api/catalog/v2/import` | `{resource_type, path, revision, content(b64), semver?, lifecycle?, archived_at?, source}` → revision + digest + `deduplicated`. ADR-2 exception: accepted only for the next expected revision or an idempotent same-digest replay (§3.4); collision with a different digest or a gap is refused | server shadow dual-write, reconciliation, seeding | internal |
+| POST | `/api/catalog/v2/publish/bundle` | raw `.noetl` bytes → bundle + playbooks + lock | cli via server | publish |
+| GET | `/api/catalog/v2/versions/{*path}` | every revision with lifecycle, semver, digest, tags (full set + count) | gui, cli | read |
+| GET | `/api/catalog/v2/blob/{digest}` | content by canonical digest (immutable cache headers); bytes are identical for every path sharing the digest, so a bare digest is never ambiguous here, unlike `resolve` (§2.2) | server, worker via server | read |
+| PUT | `/api/catalog/v2/tags/{*path}` | `{tag, revision, expected?}` compare-and-swap tag move | cli, gui (admin) | publish |
+| DELETE | `/api/catalog/v2/tags/{*path}?tag=` | remove tag | cli | publish |
+| POST | `/api/catalog/v2/lifecycle` | `{path, revision, to, reason}` deprecate / yank / publish draft | cli, gui | admin (yank), publish (others) |
+| GET | `/api/catalog/v2/deps/{*path}?rev=&depth=&mode=declared\|locked` | dependency tree | gui, cli, server | read |
+| GET | `/api/catalog/v2/rdeps/{*path}?depth=&role=` | reverse deps / impact (transitive) | cli, gui, ops | read-sensitive |
+| GET | `/api/catalog/v2/locks/{digest}` | lock document | server, cli | read |
+| POST | `/api/catalog/v2/pointers` | register/version a dataset/artifact pointer | server (from result envelopes), cli | publish |
+| GET | `/api/catalog/v2/pointers?uri=` | pointer metadata by locator | worker via server, gui | read |
+| GET | `/api/catalog/v2/lineage/{*path}?direction=up\|down&depth=` | produced-by / consumed-by | gui, ops | read |
+| POST | `/api/catalog/v2/lineage/observed` | batch of `{execution_id, playbook_pin, pointer, direction}` | server only | internal |
+| GET | `/api/catalog/v2/search?type=&attr=&tag=&q=` | attribute and tag filters + path prefix (no query language, no SQL) | gui, cli | read |
+| GET | `/api/catalog/v2/audit/{*path}` | event history view (§3.2 names) | gui, ops | read-sensitive |
+| POST | `/api/catalog/v2/keys` / `/trust` | publisher keys (add, revoke) and per-namespace trust policy; persisted as `publisher_key` entities and a per-namespace `trust_policy` record (PR 20) | owner tooling | admin |
+| GET | `/api/catalog/v2/keys` / `/trust?ns=` | list publisher keys with status; effective trust policy for a namespace | owner tooling, cli | read |
+
+The rule "every read returns the full set with a count" is kept. `search` and graph endpoints add `complete: bool` and `truncated_at`, so a capped answer can never pass for a complete one.
+
+### 4.4 gRPC and CLI sketch
+
+**gRPC:** not proposed now. axum JSON is the only interface pattern in the repo, and a gRPC facade would add a second wire contract. If the server later needs streaming resolution, add `catalog.v2.Catalog/Resolve` as a thin tonic layer in `catalog-api` behind a feature flag. That requires owner approval.
+
+**CLI:** noetlctl talks to the server, never to catalog-server directly (ADR-3). The catalog's own `catalog` binary remains an ops tool.
+
+```text
+noetl catalog publish app.noetl [--tag prod] [--draft]      # POST /api/catalog/publish/bundle (server facade, PR 22a) → v2/publish/bundle
+noetl catalog resolve muno/planner@^1.2                     # prints pin + digest
+noetl catalog deps muno/planner@prod [--locked] [--depth N]
+noetl catalog rdeps credential:adiona_actor                 # rotation impact
+noetl catalog tag muno/planner 7 prod --expect 6
+noetl catalog yank muno/planner@1.4.0 --reason "CVE-…"
+noetl catalog lineage adiona/datasets/items --down         # namespace first (ADR-5)
+```
+
+### 4.5 Integration and compatibility
+
+- **Server (ADR-3):**
+  - Keeps `POST /api/catalog/register|register/batch|list|resource|delete|restore`, `GET /api/catalog/{*}/ui_schema`, and the CAS, peer and remote routes **wire-identical**, including explicit nulls and `version: i16` ([design spec §8](catalog-model.md#8-compatibility-with-the-live-surface), AC10).
+  - Adds **public facade proxy routes** (PR 22a), additive and authenticated by the server's existing user auth/RBAC: `POST /api/catalog/publish/bundle`, `POST /api/catalog/v2-proxy/{resolve,publish,lifecycle}`, `PUT|DELETE /api/catalog/v2-proxy/tags/{*path}` and `GET /api/catalog/v2-proxy/{versions,deps,rdeps,locks,lineage,search}/…`. Each is a pass-through to catalog-server that injects the internal token and `X-NoETL-Actor`, enforces the namespace check on the canonical path before forwarding, and never forwards `import`, `keys`/`trust` writes or `lineage/observed` (those are server-internal or owner tooling). The exact proxy prefix is fixed in PR 22a; it must not collide with existing v1 routes.
+  - Adds an HTTP client in noetl/server, consumer-owned, using `catalog-model` DTOs pinned by git tag, behind `NOETL_CATALOG_SERVICE=off|shadow|authoritative`:
+    - `shadow`: after a successful Postgres register, it calls the internal-scope `v2/import` (not `v2/publish`) with `revision = server version` (ADR-2 exception, §3.4). The call is idempotent by `(path, revision, canonical_digest)`, so retries and replays are no-ops; a same-revision call with a different digest is refused and counted as divergence, and a revision gap is refused and queued for reconciliation, which back-fills the missing revisions in order. A failed shadow write never fails the user's register: it is logged, counted, and queued for a reconciliation pass that re-publishes missing revisions from Postgres. A comparator publishes coverage and divergence ([design spec §14](catalog-model.md#14-plan) P4 rule: report coverage, not only divergence).
+    - `authoritative` (P5): resolve and blob reads come from catalog-server, while Postgres stays the FK target for `noetl.event`/`noetl.keychain` until a later owner decision. If catalog-server is unavailable in this mode, the server fails the read explicitly rather than silently serving stale Postgres data; falling back is a flag flip, not an automatic behavior.
+- **Worker:**
+  - Keeps calling the server only (`POST /api/catalog/resource`, `GET /api/internal/plugins/{path}`).
+  - Two changes: verify `sha256(bytes) == digest` on WASM module fetch, which closes the ETag-trust gap; and include `reference` envelopes (already produced by `build_call_done_result`) so the server can forward `lineage/observed`.
+- **CLI:**
+  - New `catalog publish|resolve|deps|rdeps|tag|yank|lineage` through the server proxy, plus local verification before upload.
+  - Fix `catalog://x@2.0` silently dropping the version (noetl/cli `src/lib.rs:2639`): under the ADR-2 grammar a partial version such as `2.0` is rejected as ambiguous with a hint, and a full semver goes to the `Semver` selector.
+- **GUI:** the read-only additions show digest, semver, tags, lifecycle, a deps tree and a lineage panel. It reads through the gateway `/noetl/*` → server → catalog-server.
+- **Gateway:** no change. It already proxies `/noetl/{*path}` generically. catalog-server is **not** exposed through the gateway, because the shared `/api/catalog/*` prefix would collide with the server's routes (`/api/catalog/restore`, for example, exists in both).
+
+## 5. Architecture overview
+
+```mermaid
+flowchart LR
+    subgraph Clients
+      CLI[noetlctl CLI]
+      GUI[GUI]
+      WK[Worker]
+    end
+    GW[Gateway /noetl/* proxy, admin RBAC]
+    subgraph Server[noetl/server - public facade]
+      SAPI["/api/catalog/* v1 wire-compatible"]
+      SCAS[CAS + pinning + peers]
+      PG[(Postgres noetl.catalog, plugin_module, event FKs)]
+      SCLI[catalog HTTP client, NOETL_CATALOG_SERVICE flag]
+    end
+    subgraph CatalogRepo[noetl/catalog - catalog-server internal only]
+      API[catalog-api /api/catalog/v1 + v2]
+      ING[catalog-ingest dir, git, bundle, server-export]
+      EXT[catalog-extract EHDB-free]
+      MOD[catalog-model EHDB-free types, facades, resolver, CatalogRepository]
+      STO[catalog-store the only EHDB crate]
+    end
+    subgraph EHDB[EHDB ehdb-l0 v0.15.1]
+      C1[(c1 entities)]
+      C2[(c2 relations)]
+      C3[(c3 attributes)]
+      C4[(c4 types)]
+    end
+    CLI --> GW
+    GUI --> GW
+    GW --> SAPI
+    CLI -. direct mode .-> SAPI
+    WK --> SAPI
+    SAPI --> SCAS --> PG
+    SAPI --> SCLI --> API
+    API --> MOD
+    API --> ING --> EXT --> MOD
+    ING --> STO
+    API --> STO
+    STO --> MOD
+    STO ==>|EHDB boundary| C1 & C2 & C3 & C4
+```
+
+### Crate boundaries
+
+| Crate | Owns after this roadmap | Must not |
+|---|---|---|
+| `catalog-model` | Generic core (unchanged), `ids` (CatalogRef, Digest, canonical_digest), `typed` facades, `lifecycle`, `deps` (DependencySpec, resolver, cycle check, Lock), `pointer` (Locator, CredentialRef, credential refusal), `trust` types, `CatalogRepository` (+ new default-method extension trait `CatalogRepositoryV2`), v2 wire DTOs | Link EHDB, HTTP clients, or crypto backends beyond `sha2`. CI's `cargo tree` guard stays |
+| `catalog-extract` | All extraction arms in §4.1, bundle manifest parsing | Link EHDB; gate registration |
+| `catalog-store` | Datasets, folds, synthetic keys, publish/tag/lifecycle atomics, closure BFS, repair in `tick()` | Leak `EhdbError` (keep the `from_ehdb` prefix contract) |
+| `catalog-ingest` | Sources, accounting, bundle signature verification (`ml-dsa` crate, same pin as the server, `=0.1.2`, not audited) | Read paths outside `CATALOG_INGEST_ROOTS` |
+| `catalog-api` | v1 routes unchanged; v2 router; scopes | Paginate silently |
+
+**Trait evolution.** `CatalogRepository` (`repository.rs:100`) is object-safe and implemented in this repo only by `CatalogStore`. New operations go into `trait CatalogRepositoryV2: CatalogRepository`, so v1 implementors are not broken. `catalog-api` holds `dyn CatalogRepositoryV2 + Send`.
+
+**Backward compatibility and semver:**
+- All v1 HTTP routes and response shapes stay. The v1 `POST /api/catalog/objects` keeps accepting a caller-chosen `version`, but after PR 9 it refuses a *different* body at an existing `(path, version)`. That is a behavior change on a write path, so it is released as `fix:` with an owner checkpoint. **ASSUMPTION:** catalog-server has no production writers yet, because AC10 is open and no server code links it. So this does not break a real consumer.
+- No `feat!:` is planned. Release N+1 (writer) is a `feat:` because it does not break the HTTP contract. **It is a one-way storage step**, and it is labelled as such in the release notes and gated on owner approval.
+- Expected releases: about v1.1–v1.9 across Phases 1–4. semantic-release cuts one per `feat:`/`fix:` merge. ADR-4 sets the default cadence: phase work lands on a short-lived integration branch and merges once per release unit. The release units are Phase 1, **Phase 2a (reader, release N)**, **Phase 2b (writer, release N+1)**, Phase 3 and Phase 4, so about five catalog releases (v1.1–v1.5) when batching holds, with headroom up to about v1.9 for `fix:` releases between units. Phase batching **never** spans a schema reader/writer boundary (ADR-4). If the owner relaxes batching, each `feat:`/`fix:` merge cuts its own release, and the reader-before-writer order still holds. That cadence is a practice the owner may relax; build placement and the reader/writer split are not.
+
+## 6. Security, multi-tenancy and governance
+
+- **AuthN:** keep `NOETL_INTERNAL_API_TOKEN` (503 when unset, 403 when wrong). Add optional scoped tokens: `CATALOG_TOKEN_READ_SENSITIVE`, `CATALOG_TOKEN_PUBLISH`, `CATALOG_TOKEN_ADMIN`. Each defaults to the internal token so one-value deployments keep working.
+- **AuthZ:**
+  - catalog-server stays internal (ADR-3). The server enforces end-user RBAC through the existing gateway model (admin vs allowlisted user) and passes `X-NoETL-Actor` for audit only.
+  - **Reads stay open, with three exceptions** that need `read-sensitive`: `by-attribute` for `uses_credential.*`, `rdeps` with role `Credential`, and `audit`. The current doc/code mismatch at `catalog-api/src/lib.rs:27-29` vs `handlers.rs:625` is to be fixed in PR 2 (documented) and PR 21 (enforced), both planned.
+- **Secret references only:**
+  1. Extraction records aliases only, as today.
+  2. v2 `publish` runs a secret-material scan over content before append. It is a port of the server's `secret_material::scan` heuristics plus EHDB `SecretRef` refusals, and refuses with `invalid identifier: inline secret material at <location>`.
+  3. `Locator` refuses inline credentials.
+  4. `CredentialRef` admits only an alias or `provider://path#version` (ADR-1). These are non-secret references; the catalog never resolves them to values.
+  5. The `credential` type remains `catalogued: false` for content. Only alias *edges* exist, and credential content is never registered.
+  6. A guard test scans every stored record in the e2e fixtures for secret patterns.
+- **Immutability:** published content can't be changed (PR 9). Tags are the only mutable pointers, they are compare-and-swap, and their history is the c3 log. Yank never deletes. Hard delete doesn't exist.
+- **Audit trail:** the EHDB append-only log *is* the audit trail. Every v2 op carries `actor` (from `X-NoETL-Actor`, defaulting to `token:<scope>`) and `at` (epoch micros), placed as defined in §2.1: inline in `Lifecycle`, in the op envelope for everything else. `GET v2/audit` renders the history.
+- **Signing and trust:** bundles are verified with ML-DSA-87 (context `noetl-bundle/v1`) at ingest and publish. `publisher_key` entities hold public keys. A per-namespace `TrustPolicy` mirrors the CLI `Policy` and fails closed (`DenyAll`) when unreadable. Revocation is new: a revoked key blocks new publishes, and existing versions get `sys.sig_status = revoked` and are surfaced, not auto-yanked. That is an owner policy choice.
+- **WASM:** the catalog records declared capabilities. Enforcement belongs to the worker. Today every module gets all four imports (noetl/worker `src/plugin.rs:483-508`), and closing that gap is flagged for a worker follow-up outside this roadmap.
+- **Tenancy model (ADR-5):**
+  - **Now:** the namespace is the first path segment (`muno/…`, `travel/…`), matching how the gateway already separates apps. Trust policy and token scopes can be per-namespace. The namespace is taken from the **canonical** `CatalogPath` (§2.2): paths are validated and normalized once at the API edge (no `..`, no empty or dot segments, no leading/trailing `/`, no percent-encoding, no control characters), and every authorization check uses the parsed namespace, never a raw string prefix. There is no rename/move op; a "renamed" resource is a new path, and tags, dependencies and locks that cross namespaces are checked against both namespaces' policies.
+  - **Later:** for hard isolation, run **one store root per tenant** (`CATALOG_STORE_ROOT=/data/catalog/<tenant>`), i.e. one catalog-server per tenant or a router over store roots. This adds no schema and keeps AC3. EHDB `ehdb-l0` has no tenant dimension, and the `TenantId` in the reference lineage is not what the catalog links.
+- **Governance:** schema, security and release changes require owner approval (§7). Every PR is validated by Claude Code review with no P1/P2 findings. The "two catalogs" rule is enforced by tests that reject pointer content containing rows and cap pointer content at 64 KiB (ADR-1).
+
+## 7. Phased small-PR implementation roadmap
+
+Repos: **cat** = noetl/catalog, **srv** = noetl/server, **wkr** = noetl/worker, **cli** = noetl/cli, **gui** = noetl/gui. Builds and tests follow the build-placement policy in noetl/ai-meta `agents/rules/build-placement.md`: linux/amd64 on the AMD box (MS-A2, own worktree), arm64 on the Mac Studio via `~/.cargo-queue`, or on Spark. The policy file itself names only the AMD box and the Mac Studio; Spark is added per the owner's later instruction. GitHub Actions running only lightweight checks becomes true **only after** the release-pipeline change (row R, a separate owner-approved PR) merges. Today the CI `image` job and the `release.yml` multi-arch image builds still run on GitHub.
+
+**Release units.** Under ADR-4 each phase merges as one release, with one exception: Phase 2 is cut as two releases, because batching never spans a schema reader/writer boundary. **Phase 2a** (release N, reader: PRs 9–12, all v2 writes still off) ships and runs in every environment that shares a store root before **Phase 2b** (release N+1, writer: PRs 13–15) merges.
+
+| PR # | Phase | Title | Crate scope | Key changes | Tests | Commit type | Touches schema/security/release/deploy? | OWNER-APPROVAL REQUIRED |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | Unified catalog design doc with accepted ADRs | cat: `design/` | Add `design/unified-catalog.md` (this document, including the accepted ADRs in §8) and link it from the README "Status" note and `docs/wiki/Home.md` | none (docs) | `docs:` (no release) | no | no |
+| 2 | 0 | Characterization tests for known gaps | cat: store, extract, api tests | Tests named `gap_*`, not `#[ignore]`d, that **assert current behavior**: re-register overwrites `path@1`; cross-type path merge; sequence-form tool missing from `uses_tool`; `extracted_at` in seconds; `by-attribute` unauthenticated. Fix the `lib.rs:27-29` doc to match the code | new tests only | `test:` (no release) | no | no |
+| 3 | 0 | ~~ADR record~~ (folded into PR 1) | cat: `design/adr/` | ADR-1 to ADR-5 are already recorded in §8 by PR 1. Optional follow-up: split them into `design/adr/*.md` files with no change of content | none | `docs:` (no release), optional | no | no |
+| R | 0 | Release pipeline per ADR-4 | cat: `.github/workflows/` | Separate PR, outside this document: move image builds off GitHub runners to host-native builds and keep only the `rust` check + a lightweight smoke test. Contents are proposed by that PR, not by this document | CI dry-run on the PR | `ci:` (no release) | **release/deploy** | **yes**: explicit owner approval; must merge before PR 4 |
+| 4 | 1 | `ids`: CatalogRef, Digest, canonical_digest | cat: model | Parser for the reference grammar (§2.2) including ambiguity rejection; `canonical_digest` with server test vectors copied as fixtures; no persistence | unit + server-vector parity; proptest round-trip; ambiguous-input corpus | `feat:` | release | **yes**: release-triggering |
+| 5 | 1 | Lifecycle, VersionMeta, typed facades + resource-type declarations (in-memory) | cat: model | `Lifecycle`, `VersionMeta`, `typed::{PlaybookVersion, ToolDef, WasmModule, Bundle, PublisherKey, TrustPolicy}` with `to_parts/from_parts` (`PublisherKey`/`TrustPolicy` as in-memory types only: no verification, config loading or persistence); declare the ten new resource types (`tool`, `wasm_module`, `bundle`, `schema`, `lock`, `dataset`, `artifact`, `model`, `publisher_key`, `trust_policy`) in `noetl_types`; not yet persisted | facade ⇄ parts round-trip; every new type is in `noetl_resource_types()` | `feat:` | release | **yes**: release |
+| 6 | 1 | Relation/provenance variants (reader-only) | cat: model, store | Add `RelationKind::{DependsOn(DependencySpec), Produces, Consumes}`, `Provenance::Resolved` and the optional `RelationOp.actor` envelope field (§2.1); deserializable (the earlier reader step of §3.5); the store refuses to **write** them unless `CATALOG_V2_WRITES=on` | serde round-trip; v1.0.1 fixture store reopens; "v1 reader rejects v2 edge" doc test | `feat:` | **schema** | **yes**: persisted format |
+| 7 | 1 | Pointers and locators | cat: model | `DatasetPointer`, `Locator` (server scheme allowlist + `nats`, `iceberg` behind ASSUMPTION), `CredentialRef`, inline-credential refusal | negative corpus (userinfo, signed URLs, PEM) | `feat:` | **security** | **yes**: security + release |
+| 8 | 1 | Resolver, cycle check, Lock | cat: model | Pure resolver over a candidate set with the deterministic rules of §2.2; DAG check; canonical `Lock` JSON | unit + proptest (acyclic closures, yanked never chosen by ranges) | `feat:` | release | **yes**: release |
+| 9 | 2a | Enforce version immutability | cat: store | `register`: same `(path, version)` + same `content_sha256` is a no-op returning the original seq; a different hash returns `already exists:`; add the `c2` reverse-key guard | flip PR 2 `gap_overwrite` to the fixed assertion | `fix:` | **security/behavior** | **yes**: behavior tightening + release |
+| 10 | 2a | One resource type per path | cat: store | Refuse registering a path under any type other than the one recorded for it. The check runs against **every type ever registered for the path**, including archived and yanked versions, not only live ones, so cross-type reuse of a path is permanently refused | flip PR 2 `gap_cross_type`; reuse after archiving every version of the path is still refused | `fix:` | behavior | **yes**: release + behavior |
+| 11 | 2a | `Entity.meta` + `Lifecycle` op (reader release) | cat: model, store | Optional `meta`; `EntityOpKind::Lifecycle{to, at, reason, actor}`; optional `EntityOp.actor` / `AttributeOp.actor` envelope fields (§2.1); folds apply lifecycle; archived revisions shown with a distinct `archived` flag; writes gated off | v1.0.1 fixture upcast; lifecycle transition table | `feat:` | **schema** | **yes**: persisted format (release N) |
+| 12 | 2a | Publish + internal import: revision allocation + digest/semver indices | cat: store | `publish()` allocates the revision under the mutex, dedups by canonical digest, writes `\u{1}digest`/`\u{1}semver` rows; `import()` (ADR-2 exception) accepts only the next expected revision or a same-digest replay; `Restored` refused on yanked revisions; `tick()` repair; both write paths stay gated by `CATALOG_V2_WRITES=off` until PR 13 | crash-between-rows repair test; idempotent publish; semver uniqueness; import: next revision accepted, same-digest replay deduplicated, different-digest collision refused, gap refused | `feat:` | **schema** | **yes** |
+| 13 | 2b | Tags with compare-and-swap + enable v2 writes (writer release) | cat: store | `sys.tag.*` Ref attributes, compare-and-swap, history; default `CATALOG_V2_WRITES=on` | compare-and-swap conflict; full-set tag reverse lookup (set equality) | `feat:` | **schema, one-way** | **yes**: release N+1 is the rollback boundary |
+| 14 | 2b | Dependency graph queries + lock recording | cat: store | Closure/reverse BFS with depth cap and `truncated`; `record_lock` (including `Lock.unresolvable`) at `<ns>/locks/<rest>`; `Resolved` edges | 1,600-node synthetic graph; cycle refusal; reverse impact set equality; templated deps listed in `unresolvable` | `feat:` | schema | **yes** |
+| 15 | 2b | Pointers + lineage storage | cat: store | Pointer registration, `sys.at_uri.*`, `Produces`/`Consumes` Observed edges; 64 KiB content cap | URI reverse lookup; no-rows guard | `feat:` | schema | **yes** |
+| 16 | 3 | Extraction fixes | cat: extract, ingest, api | Sequence-form + nested tools in `uses_tool`/`uses_credential`; `extracted_at` micros; ingest stops using `metadata.version` as revision | flip remaining PR 2 gap tests; real-fixture corpus counts (denominator printed) | `fix:` | release | **yes**: release |
+| 17 | 3 | Dependency extraction arms | cat: extract | `DependsOn` for child playbooks (`path`, `catalog_id`, `args.*`, `version`, `digest`), wasm `plugin:`, mcp `server:`, agent `tools[]`, keychain, literal locators | fixtures from server e2e + spec examples; templated → `templated:true` | `feat:` | release | **yes** |
+| 18 | 3 | Bundle ingest with signature verification + trust config loading | cat: extract, ingest | `bundle:` source; canonical ustar read; ML-DSA-87 verify (`ml-dsa =0.1.2`); loads the PR 5 `TrustPolicy`/`PublisherKey` types from `CATALOG_TRUST_CONFIG` (missing or unreadable → `DenyAll`) and enforces them; adds no new trust types; bundles at `<ns>/bundles/<name>`; lock from manifest. Persisted trust administration follows in PR 20 (§2.8) | CLI-produced signed/unsigned/tampered fixtures; DenyAll fail-closed; missing trust config fails closed | `feat:` | **security** | **yes**: crypto dependency + trust semantics |
+| 19 | 4 | v2 read API | cat: api | `resolve`, `resolve/batch`, `versions`, `blob`, `deps`, `locks`, `pointers?uri`, `lineage`, `search` (`complete` flag) | api_acceptance for each; v1 response snapshots unchanged | `feat:` | release | **yes** |
+| 20 | 4 | v2 write API + trust administration | cat: api, store | `publish`, `publish/bundle`, internal-scope `import` (ADR-2 exception), `tags`, `lifecycle`, `pointers`, `lineage/observed`; secret-material scan on publish and import; `Idempotency-Key`; trust-key persistence (`publisher_key` entities, per-namespace `trust_policy` record, one-time seed from `CATALOG_TRUST_CONFIG`) and the `/keys`, `/trust` admin endpoints; `publish` into the reserved `system` namespace refused | 403/503 matrix; inline-secret refusal; compare-and-swap 409; import next/replay/collision/gap matrix; key add/revoke and trust-policy round-trip; revoked key blocks bundle publish; non-admin `/keys`/`/trust` write → 403; publish into `system/` refused | `feat:` | **security** | **yes** |
+| 21 | 4 | Scoped tokens + sensitive reads + ingest roots + namespace authz | cat: api, ingest | `read-sensitive`/`publish`/`admin` scopes; guard `by-attribute uses_credential.*`, `rdeps`, `audit`; `CATALOG_INGEST_ROOTS` default refuse; per-namespace checks on canonical paths (ADR-5) | auth matrix; ingest path-escape tests; namespace-alias escape tests | `fix:` | **security** | **yes** |
+| 22 | 5 | Server: shadow dual-write + comparator | srv | Consumer-owned client using `catalog-model` DTOs @ tag; `NOETL_CATALOG_SERVICE=off` default; shadow writes and seeding through `v2/import` with `revision = server version` (ADR-2 exception); reconciliation pass that back-fills gaps in order; explicit failure semantics (§4.5); coverage + divergence metrics (digest collisions and refused gaps count as divergence) | unit + e2e register→execute unchanged (AC10); shadow-failure, replay, collision and gap tests | `feat:` (srv) | release; deploy only on flip | **yes**: server release; enabling in kind/prod is a separate deploy approval |
+| 22a | 5 | Server: public catalog facade proxy routes | srv | Authenticated pass-through routes to catalog-server (§4.5), including the new server route **`POST /api/catalog/publish/bundle`** and the v2 read/publish/tag/lifecycle proxies; injects the internal token and `X-NoETL-Actor`; namespace check on canonical paths; never proxies `import`, `keys`/`trust` writes or `lineage/observed`; v1 routes untouched. Prerequisite for PRs 24 and 25 | per-route auth tests (unauthenticated → 401, non-admin yank → 403, cross-namespace → 403); pass-through fidelity of status and body, including 409 and `complete`/`truncated`; v1 response snapshots unchanged; catalog-server unavailable → explicit 503 | `feat:` (srv) | **security**, release | **yes**: new public server routes + server release |
+| 23 | 5 | Worker: verify WASM digest, forward references | wkr | sha256 of module bytes vs digest (refuse on mismatch); keep server-only calls | tampered-module test | `fix:` (wkr) | **security** | **yes** |
+| 24 | 5 | CLI: catalog publish/resolve/deps/tag/yank + version-parse fix | cli | New subcommands via the server facade (requires PR 22a); `catalog://x@2.0` rejected as ambiguous, full semver → `Semver` selector | integration against a local server + catalog-server | `feat:` (cli) | release | **yes** |
+| 25 | 5 | GUI: read-only catalog panels | gui | Digest, semver, tags, lifecycle, deps tree, lineage panel, read through the server facade (requires PR 22a) | component tests | `feat:` (gui) | release | **yes** |
+
+PR 1 is low-risk: it is a docs-only change, can't cut a release, can't affect CI behavior, and is useful on its own as the shared reference that every later review checks against.
+
+### Per-phase exit criteria
+
+- **Phase 0:** this design with ADR-1 to ADR-5 is merged (PR 1). Every `gap_*` test is green on `main` and documents current behavior. The ADR-4 release-pipeline PR (row R) has been approved by the owner and merged, so no `feat:`/`fix:` merge runs a pipeline that conflicts with the build-placement policy.
+- **Phase 1:** `catalog-model` contains every type in §2, including `PublisherKey` and `TrustPolicy` as in-memory types (PR 5; verification and config loading arrive in PR 18, persistence and admin in PR 20), and all ten new resource types are declared (PR 5). The `cargo tree` EHDB guard is green. Canonical-digest parity holds on 100% of server vectors. No v2 record is written (`CATALOG_V2_WRITES=off`); PR 6 ships read-side support only.
+- **Phase 2a (reader, release N):** cut as its own release. The v1.0.1 fixture store reopens and folds identically. AC1–AC9 stay green, and the AC3 count is 4. Immutability, single-type, publish/import and repair tests pass with v2 writes still off. Release N has run in every environment sharing a store root before any Phase 2b PR merges.
+- **Phase 2b (writer, release N+1):** cut as its own release, never batched with 2a. v2 writes default on; compare-and-swap, lock recording (including `unresolvable`) and pointer tests pass; rollback to release N is verified against a store written by N+1.
+- **Phase 3:** a real-corpus ingest (`git:` server e2e fixtures + travel) reports `accounts_for_every_file: true`. The dependency edge count is printed with its denominator. Signed bundle fixtures behave as trusted / untrusted / tampered.
+- **Phase 4:** v1 response snapshots are byte-identical. The v2 auth matrix, including namespace checks, is complete. No endpoint paginates silently.
+- **Phase 5:** the server facade routes (PR 22a) pass their auth matrix before the CLI and GUI PRs merge. Comparator coverage is ≥ 99% of registrations over a window **sized to the registration period** (design spec §14 P5). There is no divergence that can't be explained, and the reconciliation backlog is empty. The e2e register→execute loop passes (AC10 closed). The `authoritative` flip needs a separate owner deploy approval.
+
+### Risks and rollback
+
+| Risk | Mitigation / rollback |
+|---|---|
+| A v2 record makes v1.0.x binaries unable to reopen the store | Reader-then-writer rollout (PRs 6/11 then 13). Before PR 13, rollback = redeploy the previous tag. After PR 13, rollback goes only to ≥ release N. A store snapshot (copy of `CATALOG_STORE_ROOT`) is taken before the flip, at the owner's discretion |
+| Canonical digest drift vs server | Shared vectors (PR 4). The comparator in PR 22 alerts on digest mismatch |
+| Ambiguous references resolve differently in different clients | One grammar in `catalog-model` (ADR-2); ambiguous forms are rejected, not guessed; the CLI and server reuse the same DTOs |
+| Single-writer throughput | Writes are rare (about 1,600 objects). Publish is O(path history). Batch endpoints hold the lock once |
+| Closure queries grow | Depth cap + `truncated`; measured on a 1,600-node synthetic graph in PR 14 |
+| Scope creep into the business catalog | ADR-1: metadata-only pointers, 64 KiB pointer content cap, no-rows guard test |
+| Credential references leak more than intended | ADR-1: aliases and `SecretRef`s only, never values; credential reverse reads are `read-sensitive` (PR 21) |
+| Cross-tenant access through path aliases | ADR-5: canonical `CatalogPath`, authorization on the parsed namespace, no rename op (PR 21 tests) |
+| Shadow dual-write diverges or drops writes | ADR-3: idempotent writes, reconciliation pass, explicit failure semantics; coverage metric gates P5 |
+| Every `feat:`/`fix:` triggers a GitHub multi-arch image build (policy conflict) | ADR-4: the pipeline PR (row R) merges, with explicit owner approval, before PR 4. Until then no `feat:`/`fix:` PR merges. Nothing edits `release.yml` silently |
+| `ml-dsa =0.1.2` is not audited | Same pin as server/CLI. Verification failures fail closed. Flagged in PR 18 |
+| Server integration blocked on FK coupling (`noetl.event`, `noetl.keychain` → `noetl.catalog`) | Postgres stays the FK target. catalog-server holds identical `(path, revision)` and the `catalog_id` mapping in `meta.source` |
+
+No branches are deleted as part of this roadmap. Any cleanup of merged feature or integration branches is a separate owner-approved action.
+
+## 8. Accepted Architecture Decisions (ADR)
+
+Each record was reviewed with a second opinion (Codex) before acceptance. Where the second opinion added a condition, the condition is part of the decision.
+
+### ADR-1: Dataset and object pointers are catalogued as metadata only
+
+- **Status:** Accepted (2026-12-11)
+- **Context:** Results, datasets, models and artifacts are referenced across NoETL (ResultRef, `noetl-locator`, `noetl.registry`), but nothing records what a playbook produced or consumed. The README's "two catalogs" rule forbids business data in this store. The options were: keep pointers out entirely, catalogue pointer metadata only, or also catalogue schema bodies.
+- **Decision:** Dataset and object pointers live in the internal catalog as **metadata only**: locators, version or snapshot IDs, schema fingerprints, credential references (aliases or `SecretRef`s) and lineage edges. No raw secrets, no rows and no column lists. Pointer content is capped at 64 KiB. §2.7 is the model; PRs 7 and 15 are planned to implement it.
+- **Rationale:** A pointer is noetl's own object, in the same sense that a playbook reading `adiona.items` is. The rule "the internal catalog holds the playbook that reads the business data, never the data" still holds. Pointers unlock lineage and ResultRef cataloguing without importing business schemas.
+- **Consequences:** New resource types `dataset`, `artifact`, `model`. A no-rows guard test and a content cap enforce the boundary. **Scope of the schema rule:** schema bodies of dataset/object pointers stay out (a pointer holds only a schema fingerprint); any later request to store them needs a new ADR. This does not cover contract schemas (playbook input/output and tool JSON Schema), which are noetl's own objects and are stored as `schema` entities as ordinary catalog content (§2.4), distinct from business-data schemas. `noetl.registry` is not migrated in this roadmap.
+- **Second opinion (Codex):** Agree. Credential aliases must stay non-secret references with tightly scoped access. Reflected in §2.7 (references never resolved to values) and §6 (credential reverse queries are `read-sensitive`).
+
+### ADR-2: Version identity is a u32 revision plus an optional semver label
+
+- **Status:** Accepted (2026-12-11)
+- **Context:** The server's integer `version`/`catalog_id`, the worker's `PluginKey{version: u32}` and `PlaybookConfig.version`, and the GUI's `v{version}` all assume integers. Bundles and `plugin://` need semver. Options were revision + semver label, semver only, or digest only.
+- **Decision:** The `u32` revision is the storage key (persisted as `Entity.version`), allocated monotonically by the store. Each revision may carry one **immutable, unique per path, optional** semver label. This is compatible with the noetl/server integer `version` and `catalog_id`.
+- **Exception (one, explicit): internal-scope `import`.** To keep `catalog_id`↔`(path, revision)` parity, server seeding (§3.6), the shadow dual-write and reconciliation (§4.5) write through a separate privileged operation, `POST /api/catalog/v2/import` (§4.3), that carries a caller-supplied revision. It is limited to the `internal` scope, is never proxied by the server facade, and is accepted only when the revision is the next expected one for the path (`max+1`) or is an idempotent replay with the same canonical digest. The same revision with a different digest is refused, and a gap is refused; the comparator reports both as divergence (PR 22). `v2/publish` never accepts a caller-supplied revision. Planned for PRs 12 (store) and 20 (API).
+- **Rationale:** Serves integer consumers and semver consumers without a breaking change. Under semver-only, PR 9 would become `feat!:` and the v1 API would change, needing a major release.
+- **Consequences:** The grammar and deterministic resolution rules in §2.2 are normative. A semver can't be re-pointed to another digest. `metadata.version` is used only as a semver candidate, never as the revision (PR 16).
+- **Second opinion (Codex):** Agree. Define deterministic resolution and reject ambiguous revision/semver inputs. Reflected in §2.2 (selector classification, rejection of partial versions such as `2.0`, tags that look like other selectors refused) and planned for PRs 4, 8 and 24.
+
+### ADR-3: catalog-server is a separate internal service; noetl/server is its client
+
+- **Status:** Accepted (2026-12-11)
+- **Context:** The server needs catalog capabilities (resolution, locks, lineage) without changing its public API. The options were a separate internal service, linking `catalog-store` in-process in the server on a shared volume (the direction [design spec §13](catalog-model.md#13-open-questions--flagged-not-blocking), item 4, considered), or making the catalog an EHDB library.
+- **Decision:** catalog-server stays a **separate internal service**. noetl/server is the client and the public facade. There is **no in-process linking of `catalog-store`** into the server and **no EHDB-library catalog**. This keeps noetl/catalog standalone and EHDB isolated, as decided on 2026-12-05.
+- **Rationale:** Keeps the EHDB boundary and the 5-crate structure. Avoids coupling server deploys to the catalog's `FORMAT_VERSION` and single-writer constraints. Fits the rule that the server API is the only data-access path.
+- **Consequences:** No `catalog-client` crate; the server owns its HTTP client and reuses `catalog-model` DTOs. catalog-server is not exposed through the gateway. The server's public facade for CLI and GUI is a set of authenticated pass-through routes, including `POST /api/catalog/publish/bundle` (PR 22a, §4.5), which must merge before PRs 24 and 25. Rollout is `off` → `shadow` → `authoritative` (§4.5, PR 22), with each flip a separate deploy approval.
+- **Second opinion (Codex):** Agree. Shadow dual-writes need idempotency, reconciliation and explicit failure semantics. Reflected in §4.5 (idempotent by `(path, revision, canonical_digest)`, a shadow failure never fails the user's register, reconciliation from Postgres, explicit errors in `authoritative` mode) and in the planned PR 22 tests.
+
+### ADR-4: Release images are built on policy hosts; merges are batched per phase
+
+- **Status:** Accepted (2026-12-11)
+- **Context:** `release.yml` builds `linux/amd64` and `linux/arm64` images on GitHub runners, and the CI `image` job builds an image on every PR. The 2026-11-27 build-placement policy moves heavy builds to the AMD box and the Mac Studio. The options were: (a) keep the pipeline as is; (b) build release images on policy hosts and keep only lightweight checks on GitHub; (c) (b) plus phase-batched merges, so a phase produces one release.
+- **Decision:** Direction is **option (c)**. amd64 images are built on the AMD box (MS-A2); arm64 images on the Mac Studio (through `~/.cargo-queue`) or on Spark. The policy file (noetl/ai-meta `agents/rules/build-placement.md`) names the AMD box and the Mac Studio; Spark is added per the owner's later instruction. GitHub keeps only the `rust` check plus a lightweight smoke test. Merges are batched per phase so a phase produces one release, **except that batching never spans a schema reader/writer boundary**: Phase 2 is cut as two releases, 2a (reader, release N: PRs 9–12) and 2b (writer, release N+1: PRs 13–15), and 2b merges only after 2a has run in every environment sharing a store root (§3.5, §7).
+- **Rationale:** It is consistent with the build-placement policy and keeps the number of releases proportional to phases, not PRs.
+- **Consequences:** **This ADR does not itself change `release.yml` or any other workflow.** Any edit to release workflows or deploys is a separate PR (row R in §7) that needs explicit owner approval, and it must land before any `feat:`/`fix:` PR (PR 4 onward) merges.
+- **Second opinion (Codex), dissent recorded:** prefers option (b), because the build-placement policy fixes the build hosts but does not require phase-batched merges.
+- **Resolution:** Build placement is accepted now and is binding. Phase batching is a release-cadence practice and may be relaxed by the owner without a new ADR. The reader/writer split is not part of that practice and can't be relaxed by batching.
+
+### ADR-5: The namespace is the first path segment; per-tenant store roots later
+
+- **Status:** Accepted (2026-12-11)
+- **Context:** The catalog has no tenant dimension, and EHDB `ehdb-l0` has none either. The gateway already separates apps by path prefix. The options were: namespace = first path segment now and per-tenant store roots later; a tenant field on `Entity` now; or no tenancy.
+- **Decision:** The namespace is the **first path segment** now. Hard isolation comes later through **per-tenant store roots**. **No tenant field is added to `Entity`.**
+- **Rationale:** Adds no schema, keeps AC3, and matches how apps are already separated. Per-tenant store roots give hard isolation when it is needed, still without a schema change.
+- **Consequences:** Trust policy and token scopes can be per namespace (§6). PR 11 does not grow a second persisted field. Type-specific paths keep the namespace first (`<ns>/tools/<kind>`, `<ns>/bundles/<name>`, `<ns>/locks/<rest>`, `<ns>/datasets/…`). Clarifying exception: builtin and seeded definitions live in the reserved, global, read-only `system` namespace, which every namespace can read and only internal seeding can write (§2.2).
+- **Second opinion (Codex):** Agree as the interim model. Namespace parsing and authorization must be canonicalized so path aliases or renames can't cross tenant boundaries. Reflected in §2.2 (`CatalogPath` canonical form), §6 (authorization on the parsed namespace, no rename op) and the planned PR 21 tests.
+
+## 9. Evidence appendix
+
+This design was checked against the following sources. Repos are cited as `noetl/<repo>: <path>` at the commits below.
+
+**Commits:**
+
+| Repo | Commit |
+| :-- | :-- |
+| noetl/catalog | `f355b12` (v1.0.1 crate code) |
+| noetl/server | `b2fec1b` |
+| noetl/worker | `a12453e` |
+| noetl/cli | `e81c6a6` |
+| noetl/tools | `61eb1b0` |
+| noetl/docs | `d8be1ec` |
+| noetl/ehdb | `6b04669` (tag v0.17.1) |
+| noetl/gateway | `2cf8384` |
+| noetl/gui | `c07dd34` |
+| noetl/ai-meta | `5afac25` |
+
+**noetl/catalog@f355b12:**
+- `README.md`, `Cargo.toml`, `.releaserc.json`, `.github/workflows/{ci,release}.yml`
+- [`docs/wiki/Architecture.md`](../docs/wiki/Architecture.md), [`docs/wiki/Ingest-and-API.md`](../docs/wiki/Ingest-and-API.md), [`docs/wiki/Releasing.md`](../docs/wiki/Releasing.md)
+- [`design/catalog-model.md`](catalog-model.md) (§2, §2.9, §2.10, §7–§14)
+- `crates/catalog-model/src/{lib,entity,relation,attribute,resource_type,noetl_types,constraints,ops,repository}.rs`
+- `crates/catalog-store/src/{store,lib,datasets}.rs`
+- `crates/catalog-extract/src/lib.rs`
+- `crates/catalog-ingest/src/lib.rs`
+- `crates/catalog-api/src/{lib,handlers}.rs`
+- the test suite: about 150 `#[test]` functions across 33 files, including `crates/catalog-extract/tests/playbook_facts.rs`, `crates/catalog-store/tests/ac3_dataset_count_is_fixed.rs` and `crates/catalog-store/tests/reopen_durability.rs`
+
+**noetl/server@b2fec1b:** `src/main.rs:108-136`; `src/handlers/{catalog,catalog_cas,catalog_log,catalog_read,catalog_relation,catalog_snapshot,plugins,execute}.rs`; `src/services/{catalog,catalog_cas,catalog_peer,catalog_remote,catalog_sources,result_store,object_backend}.rs`; `src/db/queries/{catalog,registry,result_store}.rs`; `db/ddl/postgres/schema_ddl.sql`; `orchestrate-core/src/{playbook,catalog,parse,dsl}.rs`; `src/instances/identity.rs`; `src/system_plugins.rs`.
+
+**noetl/worker@a12453e:** `src/executor/command.rs` (876-915, 1975, 2440-2660, 3424, 4291); `src/plugin.rs`; `src/scrub.rs`; `src/executor/{auth_alias,keychain_namespace,mcp}.rs`; `src/client/{control_plane,sealed}.rs`; `src/ehdb/systemstore.rs`; `Cargo.toml:289`.
+
+**noetl/tools@61eb1b0:** `src/registry.rs`; `src/tools/{mod,playbook}.rs`; `src/redact.rs`; `noetl-locator/src/lib.rs`; `src/spool/item.rs`.
+
+**noetl/cli@e81c6a6:** `src/lib.rs` (246, 1001-1105, 1311, 1448, 2215-2639, 2954, 3342, 6224-6458, 7099-7126); `src/bundle/{mod,compile,sign,caps,plugin}.rs`; `src/wasm_step.rs`; `src/playbook_runner.rs:3084-3092`; `docs/signed-bundles.md`.
+
+**noetl/gui@c07dd34:** `src/services/{api,catalogVersions}.ts`; `src/components/Catalog.tsx`; `src/types/index.ts:44`; `src/main.tsx`.
+
+**noetl/gateway@2cf8384:** `src/main.rs:486-491,674-676`; `src/proxy.rs`; `src/auth/{middleware,mod}.rs`; `src/authorization.rs`; `config/gateway_config.rs`.
+
+**noetl/ehdb@6b04669:** `crates/ehdb-l0/src/{lib,dataset,engine,dedupe,catalog,registry,wasm,blob,secret_ref,format_version}.rs`; `ehdb-system/src/lib.rs`; `ehdb-transaction/src/lib.rs`; `ehdb-catalog`; `design/north-star-distributed-registry.md`; `docs/{SCOPE,catalog-upgrade,RELEASING}.md`.
+
+**noetl/docs@d8be1ec:** `docs/reference/dsl/index.md`; `docs/reference/dsl/generated/index.md`; `docs/reference/tools/{index,agent}.md`; `docs/reference/playbook/steps/playbook.md`; `docs/reference/catalog-resources.md`; `docs/reference/{auth_and_keychain_reference,result_storage,tempref_storage,api_usage}.md`; `docs/architecture/{mcp_catalog_architecture,system_pool_and_wasm_plugins}.md`; `docs/gui/catalog-ux.md`.
+
+**noetl/ai-meta@5afac25:** `docs/rfc/{distributed-playbook-catalog,ehdb-catalog-relation,interop-topology-and-ai-mcp-playbooks,interop-missing-tools-build-plan}.md`; `docs/decisions/2026-11-0{7,8}-*.md`; `STATUS.md`; `memory/current.md`; `agents/rules/{build-placement,data-access-boundary,execution-model,self-sufficiency}.md`.
+
+**NoETL DSL/agentic specs (provided to the design review):** `noetl_dsl_reference_dynamic_tool_set_spec.md` (§8, §9), `noetl_agentic_dsl_schema_and_migration_spec.md`, `noetl_agentic_dsl_execution_spec.md`, `noetl_state_assignment_spec.md`, `noetl_dynamic_execution_spec.docx.md`. References in this document to the "dynamic tool-set spec", "schema spec", "execution spec" and "dynamic execution spec" point to these files.
+
+**Not verified or not found:**
+- The **2026-12-05 decision** not to turn noetl/catalog into an EHDB library has no record in noetl/ai-meta `docs/decisions/` at `5afac25` (the latest entry is 2026-11-08). ADR-3 records it here.
+- The exact `canonical_digest` normalization rules in noetl/server `orchestrate-core/src/catalog.rs:73` were not re-derived (ASSUMPTION; PR 4 pins them with vectors).
+- `plugin://` exists only in the CLI (bundles), not in the server or worker. No lockfile or dependency manifest exists anywhere. There is no tool manifest or plugin manifest format, and no WIT/component-model ABI.
+- No `TempRef` type exists in code (docs only).
+- `noetl.result_ref` DDL exists, but no Rust queries against it were found.
+- noetl/tools `Cargo.toml` says 4.0.1, while the worker pins `noetl-tools =6.1.3`, so the tools commit above may lag what the worker runs.
+- No ehdb v0.15.1→v0.17.1 changelog was available.
+- The noetl/ai-meta `repos/catalog` submodule was not populated at `5afac25`.
+- No server export endpoint for catalog seeding exists (§3.6 ASSUMPTION).
+- An `iceberg` locator scheme is not in the server allowlist (ASSUMPTION; new).
+- That catalog-server has no production writers (the basis for the PR 9 compatibility claim) is inferred from AC10 being open and from no server code referencing it.

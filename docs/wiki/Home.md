@@ -8,6 +8,7 @@ A generalized, event-sourced catalog of **NoETL's own internal resources** — p
 | :-- | :-- |
 | **Current release** | [v1.0.1](https://github.com/noetl/catalog/releases/tag/v1.0.1) at [`756f3c6`](https://github.com/noetl/catalog/commit/756f3c6bf2887494a1fc66a6bea6d67a39f56e74), 2026-12-05. The first release was [v1.0.0](https://github.com/noetl/catalog/releases/tag/v1.0.0) at [`e070257`](https://github.com/noetl/catalog/commit/e070257570c57a14629ffe51abb25fb2bfb8baed), the same day; the crate code is identical between them |
 | **Design spec** | [`design/catalog-model.md`](https://github.com/noetl/catalog/blob/main/design/catalog-model.md) — read it before adding a resource type |
+| **Unified catalog** | [`design/unified-catalog.md`](https://github.com/noetl/catalog/blob/main/design/unified-catalog.md) — accepted design, roadmap and ADRs (2026-12-11) |
 | **Storage** | `ehdb-l0` + `ehdb-core`, git tag [`v0.15.1`](https://github.com/noetl/ehdb/releases/tag/v0.15.1). Same pin as `noetl/server` and `noetl/worker`. Nothing else. |
 | **Toolchain** | 1.99.0, pinned in `rust-toolchain.toml` (`workspace.package.rust-version` is the same) |
 | **Image** | `ghcr.io/noetl/catalog` — multi-arch manifest (`linux/amd64` + `linux/arm64`) |
