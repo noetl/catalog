@@ -1,0 +1,9 @@
+workflow:
+  - step: fetch
+    tool:
+      kind: http
+      url: "{{ workload.base_url }}/items?id={{ vars.id }}"
+      headers: {Authorization: "Bearer {{ keychain.token }}"}
+    next:
+      - when: "{{ result.status == 200 }}"
+        then: [{step: end}]

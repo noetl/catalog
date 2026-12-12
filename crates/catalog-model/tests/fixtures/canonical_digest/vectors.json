@@ -1,0 +1,124 @@
+{
+  "_provenance": {
+    "generator": "noetl/server orchestrate-core catalog::playbook_digest (orchestrate-core/src/catalog.rs:73)",
+    "server_commit": "41d6acc3ced1f0f4d8e59870e6b36062a3101583",
+    "toolchain": "server rust-toolchain.toml 1.99.0, server Cargo.lock",
+    "note": "Each entry maps a fixture file in this directory to the server's digest, or to the server's refusal message (error). Regenerate by running the server's playbook_digest over these files; never hand-edit."
+  },
+  "vectors": {
+    "01_playbook_basic.yaml": {
+      "digest": "sha256:b2cc9572d45c1b2cf3b607cbb6ce9439a970d73749beba01c6ca735e219043f7"
+    },
+    "02_playbook_reformatted_comments.yaml": {
+      "digest": "sha256:b2cc9572d45c1b2cf3b607cbb6ce9439a970d73749beba01c6ca735e219043f7"
+    },
+    "03_empty_document.yaml": {
+      "digest": "sha256:74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+    },
+    "04_null_scalar.yaml": {
+      "digest": "sha256:74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+    },
+    "05_scalars_top_level_string.yaml": {
+      "digest": "sha256:3fe01def54b1c6cd795b2ebfcbab64150f6a507bce043040c662c682eebfed1e"
+    },
+    "06_integers.yaml": {
+      "digest": "sha256:41469d457d093d860edba46bde75a5b71b2b9e2e1cf9c3443c4b499d0ec7751b"
+    },
+    "07_floats.yaml": {
+      "error": "playbook content has no digest: over_u64: invalid type: integer `18446744073709551616` as u128, expected any YAML value at line 7 column 11"
+    },
+    "08_float_specials.yaml": {
+      "digest": "sha256:8f5aa92a95f8662c9380b3c366e5c3f7155299c4958b2b0f3ea7b82e4af04e08"
+    },
+    "09_booleans_and_yaml11_words.yaml": {
+      "digest": "sha256:b7c930a68bffa9f10820bde490b36ed0ae9ec1a09bb96773a0ff0f58e10fa96f"
+    },
+    "10_strings_quoting.yaml": {
+      "digest": "sha256:866ca1d663d867eff71d84e33ee8a178f0aeb548bd5e7fbcbcc1007dd4852a86"
+    },
+    "11_block_scalars.yaml": {
+      "digest": "sha256:1e9a2519bd2339321fa68e860524e0f357642e48f73f4ac7d06da3cfaefc7715"
+    },
+    "12_nested_sorting.yaml": {
+      "digest": "sha256:d45aca8ace4d99edd0a8bb79d2345945cdc4df5eb6ccc8f081df5060a764cc65"
+    },
+    "13_anchors_aliases.yaml": {
+      "digest": "sha256:7b4155bea7364dc11d3dafb545e50991fb3dafd0125e514a4441cd50aa63c9a8"
+    },
+    "14_merge_key_literal.yaml": {
+      "digest": "sha256:75ded04997464ff40e61bf9f6ef6c13cdc97215d819ade2b1ee03c75b1cb3a13"
+    },
+    "15_unicode_keys.yaml": {
+      "digest": "sha256:9ea72f54ededa4f64206b4e69e130ddbedf5540e01f3eab2b595a54de60f7dc2"
+    },
+    "16_deep_nesting.yaml": {
+      "digest": "sha256:83ddf809a690195b9f02a288570e7a74f6fd72929c7814f6325fd241257e718b"
+    },
+    "17_jinja_templates.yaml": {
+      "digest": "sha256:1b6e9bc705f77d998eb0e969402d32809cb2db052e2cfe818747c9c8a6f53523"
+    },
+    "18_flow_and_document_marker.yaml": {
+      "digest": "sha256:c2e28fcc8f294b1abf46015c135cd440592df71f8fe1a0725bb442898caca8f7"
+    },
+    "19_err_non_string_key.yaml": {
+      "error": "playbook content has no digest: mapping key Number(1) is not a string"
+    },
+    "20_err_complex_key.yaml": {
+      "error": "playbook content has no digest: mapping key Sequence [Number(1), Number(2)] is not a string"
+    },
+    "21_err_custom_tag.yaml": {
+      "error": "playbook content has no digest: YAML tag !custom has no JSON form"
+    },
+    "22_err_invalid_yaml.yaml": {
+      "error": "playbook content has no digest: did not find expected node content at line 2 column 1, while parsing a flow node"
+    },
+    "23_err_duplicate_key.yaml": {
+      "error": "playbook content has no digest: duplicate entry with key \"a\""
+    },
+    "24_err_bool_key.yaml": {
+      "error": "playbook content has no digest: mapping key Bool(true) is not a string"
+    },
+    "25_err_null_key.yaml": {
+      "error": "playbook content has no digest: mapping key Null is not a string"
+    },
+    "26_err_multi_document.yaml": {
+      "error": "playbook content has no digest: deserializing from YAML containing more than one document is not supported"
+    },
+    "27_crlf_line_endings.yaml": {
+      "digest": "sha256:4af3259836a1c825190abb561173c89a9e564dd8933f61d69e10d9d94bf307d6"
+    },
+    "28_bom_prefix.yaml": {
+      "digest": "sha256:015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+    },
+    "29_long_string.yaml": {
+      "digest": "sha256:a78511c99a11288547e018bbe671ee49b6e3954ecfaa7cd66c8a3f4b6876640a"
+    },
+    "30_numeric_strings_vs_numbers.yaml": {
+      "error": "playbook content has no digest: g: invalid type: integer `100000000000000000000` as u128, expected any YAML value at line 7 column 4"
+    },
+    "31_real_dedup_critical_stream.subscription.yaml": {
+      "digest": "sha256:e2da35ff92088dc72c52ae2e90f4eb5d18e36b3161805c22b85a8b2753bd194a"
+    },
+    "32_real_hook_bearer.subscription.yaml": {
+      "digest": "sha256:34a696704024c4721a0e7c4c20ff63e5adc68ebbc508c99808f7a4f24bc36b62"
+    },
+    "33_real_playbook_composition.yaml": {
+      "digest": "sha256:f9caa13493fe4949b5cafef5d010e6971ed99f01b9049151c87f758cdae599d6"
+    },
+    "34_real_save_delegation_test.yaml": {
+      "digest": "sha256:8b16d28be57dd27a59a764c07176117b9c0119060f26721c781784bda0e069c7"
+    },
+    "35_real_test_vars_block.yaml": {
+      "digest": "sha256:e12002df7c72009a950e009812bce41337b3a1d1aff186caa11b669833a53fba"
+    },
+    "36_real_webhook_orders.subscription.yaml": {
+      "digest": "sha256:f1c78bac618fe8adecaf5e96594ad71e2af2cdf3ddf4664da807c7b89cc7e8fb"
+    },
+    "37_floats_valid.yaml": {
+      "digest": "sha256:39cc504b1aa5d8c1600cea67b89d25aff1845c875860c21a45f8c0e656f3c64b"
+    },
+    "38_numeric_strings_valid.yaml": {
+      "digest": "sha256:a6a4354662a5c3a08a7b321cf346f6345a7278937de7f1698fced2af3e401e6f"
+    }
+  }
+}

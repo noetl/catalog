@@ -1,0 +1,3 @@
+# Fixture bytes are test data: CRLF and BOM fixtures must reach the parser
+# unchanged, whatever core.autocrlf says.
+crates/catalog-model/tests/fixtures/** -text

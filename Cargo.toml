@@ -46,6 +46,15 @@ catalog-ingest = { path = "crates/catalog-ingest" }
 # implementation would be a second opinion on the thing being catalogued.
 serde_yaml = "0.9"
 
+# Catalog identity (`catalog_model::ids`). `canonical_digest` must be byte-identical to
+# noetl/server orchestrate-core `playbook_digest`, which hashes with sha2 0.10 and
+# renders lowercase hex; `semver` types the `@1.4.2` / `@^1.4` selectors (ADR-2).
+# sha2 is the only crypto catalog-model may link (design/unified-catalog.md §5).
+semver = "1"
+sha2 = "0.10"
+hex = "0.4"
+proptest = "1"
+
 # The fleet's metrics crate, at the version noetl/server pins, so a scrape from this
 # crate and from the server render identically.
 #

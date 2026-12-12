@@ -1,0 +1,9 @@
+plain: hello world
+single: 'it''s'
+double: "tab\tnewline\nquote\"backslash\\"
+number_string: "42"
+bool_string: "true"
+unicode: "héllo – 日本語 🚀"
+escape_u: "\u2028\u0000\u001f"
+slash: "a/b"
+html: "<script>&amp;</script>"

@@ -1,0 +1,7 @@
+base: &b
+  retries: 3
+  timeout: 10
+first: *b
+second: *b
+list: &l [1, 2]
+again: *l

@@ -1,0 +1,8 @@
+# same content as 01, reordered keys and comments
+kind: Playbook   # kind
+workflow:
+- next: [{step: end}]
+  step: start
+- {step: end}
+metadata: {path: demo/hello, name: hello}
+apiVersion: "noetl.io/v2"

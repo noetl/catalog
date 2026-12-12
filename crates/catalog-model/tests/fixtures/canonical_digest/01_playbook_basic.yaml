@@ -1,0 +1,10 @@
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: hello
+  path: demo/hello
+workflow:
+  - step: start
+    next:
+      - step: end
+  - step: end
