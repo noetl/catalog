@@ -48,6 +48,12 @@ ResourceType  ──<  Entity  >──  Attribute
 
 The catalog never dereferences a locator, and its errors never echo the refused input. See [design §2.7](../../design/unified-catalog.md).
 
+**Resolution and locks (model only).** From roadmap PR 8, `catalog_model::deps` also holds a pure resolver and the `Lock` document, with no store support yet (`record_lock` and `Provenance::Resolved` edges come in PR 14):
+- `resolve` / `Resolver` select a root `CatalogRef` and its `DependsOn` closure from a `CandidateSource` by the fixed §2.2 rules (ranges and `latest` never pick draft or yanked revisions; nothing picks an archived one; `expect` never falls back; a bare digest matching more than one path is ambiguous). The output does not depend on input order.
+- A `DependsOn` cycle is refused with the cycle path; `Invokes` cycles are reported, not refused. Templated, optional-missing and `noetl://` peer dependencies go to `Lock.unresolvable`; a required one that fails refuses the resolution.
+- A lock pins **one revision per path**. Two declarations that select different revisions of one path are a `Conflict` error (ASSUMPTION, see design §2.6's PR 8 note). Closures are capped at 4096 paths and a 32-edge chain.
+- `Lock` content is canonical JSON (`noetl-lock/1`), its digest is the sha256 of those bytes, entries are in a canonical topological order with the root last, and deserialization enforces every invariant. It lives at `<ns>/locks/<root path without its ns>`; `typed::LockVersion` is its facade.
+
 An unpinned `EntityRef` stays unpinned; defaulting a version would fabricate a claim the source never made.
 
 ### noetl's known types (six discovered + ten v2)
