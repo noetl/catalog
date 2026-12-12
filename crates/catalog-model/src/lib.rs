@@ -23,6 +23,16 @@
 //! break by accident.
 //!
 //! [spec]: https://github.com/noetl/catalog/blob/main/design/catalog-model.md
+//!
+//! # Identity
+//!
+//! [`ids`] holds the catalog's identity vocabulary from
+//! [`design/unified-catalog.md`][unified] §2.2: canonical paths, revisions,
+//! digests, version selectors, the reference grammar, and `canonical_digest`
+//! (byte-identical to noetl/server's `playbook_digest`). It is pure: nothing in it
+//! is persisted yet.
+//!
+//! [unified]: https://github.com/noetl/catalog/blob/main/design/unified-catalog.md
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +42,7 @@ mod relation;
 mod resource_type;
 
 pub mod constraints;
+pub mod ids;
 pub mod noetl_types;
 pub mod ops;
 pub mod repository;
@@ -39,6 +50,10 @@ pub mod repository;
 pub use attribute::{Attribute, AttributeValue};
 pub use constraints::{validate_attribute, ConstraintViolation};
 pub use entity::{Entity, EntityRef};
+pub use ids::{
+    canonical_digest, parse_ref, CatalogPath, CatalogRef, Digest, DigestAlg, IdError, ParsedRef,
+    Revision, SourceRef, VersionSelector,
+};
 pub use noetl_types::{is_known_noetl_type, noetl_resource_types, noetl_type_description};
 pub use relation::{
     Cardinality, ForeignKey, Provenance, ReferentialAction, Relation, RelationKind,

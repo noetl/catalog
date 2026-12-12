@@ -1,0 +1,9 @@
+t: true
+f: false
+yes_word: yes
+no_word: no
+on_word: on
+cap_true: True
+null_word: null
+tilde: ~
+empty_value:

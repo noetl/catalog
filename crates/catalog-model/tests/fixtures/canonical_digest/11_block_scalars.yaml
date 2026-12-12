@@ -1,0 +1,11 @@
+literal: |
+  line one
+  line two
+folded: >
+  folded
+  text
+strip: |-
+  no trailing newline
+keep: |+
+  keep trailing
+

@@ -1,0 +1,8 @@
+zero: 0
+neg: -42
+big: 18446744073709551615
+min_i64: -9223372036854775808
+octal_like: 0o17
+hex_like: 0x1F
+leading_zero: 007
+plus: +5

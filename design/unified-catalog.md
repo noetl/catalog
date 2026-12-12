@@ -80,7 +80,7 @@ Line references into noetl/catalog are against `f355b12`. References into other 
 /// `<namespace>/<rest>`; the namespace is the first path segment (ADR-5).
 pub struct CatalogPath(String);            // canonical form only; case preserved; no '\u{1}' prefix; no '..'; ≤ 512 bytes
 pub struct Revision(pub u32);              // monotonic per path, allocated by the store; sole exception: internal-scope `import` (ADR-2); persisted as Entity.version
-pub struct Digest { pub alg: DigestAlg, pub hex: String }   // "sha256:<64 hex>"
+pub struct Digest { alg: DigestAlg, hex: String }   // "sha256:<64 lowercase hex>"; private fields, read via alg()/hex(), valid by construction
 pub enum DigestAlg { Sha256 }
 
 pub enum VersionSelector {
@@ -100,15 +100,27 @@ pub struct CatalogRef {
 ```
 
 **Invariants:**
-- `CatalogRef::parse` accepts a strict superset of the server's `PlaybookRef` grammar for catalog-local forms. `noetl://<instance>/…` and `gs://`/`db://`/… source URIs are parsed into `SourceRef` and passed to the server. They are never resolved by catalog-server, because peer import is a server concern.
+- `CatalogRef::parse` accepts a strict superset of the server's `PlaybookRef` grammar for catalog-local forms, **except** for these non-canonical forms the server's `validate_path`/`parse` accepts and the catalog refuses (ADR-5 canonical paths; `tests/ref_server_compat.rs` checks each one against the server grammar):
+  - single-segment paths (`a`);
+  - empty segments and a trailing `/` (`a//b`, `a/b/`);
+  - `.` segments (`a/./b`; the server refuses only `..`);
+  - whitespace at the start or end of a segment (`a /b`);
+  - `%` and `\` anywhere in the path;
+  - a namespace outside ASCII `[A-Za-z0-9_.-]+`, which includes a `:` in the namespace and any non-ASCII namespace;
+  - Unicode format characters (category Cf: zero-width space/joiners, bidi overrides, BOM, …) anywhere in the path;
+  - `@+3` (a revision is unsigned decimal digits);
+  - a reference longer than 2048 bytes after trimming (the server bounds only the path).
+
+  Outside the namespace, NFC and NFD spellings stay two distinct paths (known limitation; no normalization). PR 22 seeding/shadow import must report every server path the catalog refuses rather than drop it. A bare path and `@latest` both parse to `Latest` (the server's `Default` vs `Latest` pinning distinction is not kept), so `CatalogRef`'s `Display` must never be used to rebuild a server reference.
+- `noetl://<instance>/…` and `gs://`/`db://`/… source URIs are parsed into `SourceRef` and passed to the server. They are never resolved by catalog-server, because peer import is a server concern.
 - **Selector classification is deterministic (ADR-2)** and depends only on the text after `@`:
   - all decimal digits → `Revision` (so `@3` is always revision 3, never semver `3.0.0`);
   - `sha256:<64 hex>` → `Digest`;
   - a full `MAJOR.MINOR.PATCH[-pre][+build]` → `Semver`;
   - a string starting with a comparator (`^`, `~`, `=`, `<`, `>`, `*`) → `Range`;
   - `latest` → `Latest`;
-  - otherwise a tag name matching `[a-z][a-z0-9._-]*`.
-  Anything else, including partial versions such as `2.0` or `1.4`, is **rejected as ambiguous** with a hint (`@2` for a revision, `@2.0.0` for an exact semver, `@^2.0` for a range). Tag names that would classify as any other selector are refused at tag creation, so one input string never has two meanings.
+  - otherwise a tag name matching `[a-z][a-z0-9._-]*`, at most 128 bytes, that does not start with `v`/`V` followed by a digit (`v1`, `v1.2.3` read as versions and are refused, never tags).
+  Anything else, including partial versions such as `2.0` or `1.4`, is **rejected as ambiguous** with a hint (`@2` for a revision, `@2.0.0` for an exact semver, `@^2.0` for a range). Tag names that would classify as any other selector are refused at tag creation, so one input string never has two meanings. The `VersionSelector` variants are unchecked; `VersionSelector::tag` is the checked constructor, and serializing a selector whose text would not parse back to itself (`Tag("3")`, `Revision(0)`) is an error.
 - When several candidates match one selector, the winner is fixed: `Range` picks the highest matching semver among `Published`/`Deprecated` revisions; `Latest` picks the highest `Published` revision. When a ref carries both a selector and `expect`, the selected revision must match the expected digest or resolution fails; it never falls back.
 - `Range` and `Latest` never select `Yanked` or `Draft` revisions.
 - `Revision` and `Digest` resolve every `Draft`, `Published`, `Deprecated` and `Yanked` revision, so existing pins and locks keep working after a yank.
