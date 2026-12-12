@@ -56,7 +56,10 @@ pub use datasets::{
     RelationDataset, RelationOp, RelationOpKind, TypeDataset, TypeOp, DATASET_C1_ENTITY,
     DATASET_C2_RELATION, DATASET_C3_ATTRIBUTE, DATASET_C4_TYPE,
 };
-pub use store::{CatalogStore, PartCounts, Registered, StoreConfig, Ticked};
+pub use store::{
+    v2_writes_from_env_value, CatalogStore, PartCounts, Registered, StoreConfig, Ticked,
+    V2_WRITES_ENV,
+};
 // The storage-neutral boundary, re-exported so a caller holding a `CatalogStore` can
 // name the trait and error without a second import path.
 pub use catalog_model::{CatalogError, CatalogRepository, CatalogResult};

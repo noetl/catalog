@@ -541,6 +541,45 @@ async fn an_unknown_relation_kind_is_refused() {
     );
 }
 
+/// The v2 kinds (`depends_on`, `produces`, `consumes`) are not v1-route kinds: the v1
+/// body cannot carry a `DependencySpec`, and a v2 record must never be written by a v1
+/// route. They are refused as unknown (400), exactly as before they existed, and the
+/// error still lists only the v1 kinds.
+#[tokio::test]
+async fn a_v2_relation_kind_is_refused_by_the_v1_route() {
+    let Api { app, _dir } = api();
+    for kind in ["depends_on", "produces", "consumes"] {
+        for route in ["POST", "DELETE"] {
+            let body = serde_json::json!({
+                "from_type": "playbook", "from_path": "a",
+                "to_type": "playbook", "to_path": "b",
+                "kind": kind
+            });
+            let req = Request::builder()
+                .method(route)
+                .uri("/api/catalog/relations")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::from(body.to_string()))
+                .expect("req");
+            let (st, b) = call(&app, req).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{route} {kind}: {b}");
+            let msg = b.as_str().unwrap_or_default();
+            let known = msg.split("known:").nth(1).unwrap_or_default();
+            assert!(
+                msg.contains("unknown relation kind")
+                    && known.contains("references")
+                    && !["depends_on", "produces", "consumes"]
+                        .iter()
+                        .any(|k| known.contains(k)),
+                "{route} {kind}: {msg}"
+            );
+        }
+    }
+    let (_, b) = call(&app, get("/api/catalog/relations/a")).await;
+    assert_eq!(b["count"], 0, "nothing was written");
+}
+
 /// A read for something absent is 404, not an empty 200 that reads like "exists but
 /// empty".
 #[tokio::test]

@@ -21,7 +21,7 @@
 //! answers "which runs were children of this run" but not "which playbooks reference
 //! this playbook", which needs re-parsing every stored body.
 
-use crate::EntityRef;
+use crate::{DependencySpec, Digest, EntityRef};
 use serde::{Deserialize, Serialize};
 
 /// What kind of edge this is.
@@ -62,6 +62,20 @@ pub enum RelationKind {
     /// CASCADE` are different claims about whether the target can be removed at all,
     /// which is exactly the question `relations_to` exists to answer.
     References(ForeignKey),
+    /// **v2.** A declared dependency on another catalogued resource, with the
+    /// constraint and role the source stated (§2.6). The payload is a property of
+    /// the edge, not part of its identity — see [`Self::discriminant`].
+    ///
+    /// ⚠ Reader-only in this release: deserializable everywhere, but the store
+    /// refuses to **write** it unless `CATALOG_V2_WRITES=on` (§3.5). A v1.0.x
+    /// binary cannot read it at all.
+    DependsOn(DependencySpec),
+    /// **v2.** Lineage: the source (an execution's playbook) produced the target
+    /// (a dataset/artifact pointer). Reader-only in this release, as `DependsOn`.
+    Produces,
+    /// **v2.** Lineage: the source consumed the target. Reader-only in this
+    /// release, as `DependsOn`.
+    Consumes,
 }
 
 /// The semantics of one foreign key, as its DDL declared them.
@@ -140,12 +154,32 @@ pub enum ReferentialAction {
 }
 
 impl RelationKind {
-    /// Every variant, with a representative payload for `References`.
+    /// Every variant, with a representative payload for `References` and
+    /// `DependsOn`.
     ///
-    /// ⚠ This is for exhaustive iteration, so the `References` payload here is
-    /// arbitrary. Anything that compares *kinds* must use [`Self::discriminant`], not
-    /// equality against a member of this array.
+    /// ⚠ This is for exhaustive iteration, so the payloads here are arbitrary.
+    /// Anything that compares *kinds* must use [`Self::discriminant`], not equality
+    /// against a member of this array. It includes the v2 kinds; a caller that may
+    /// only produce v1 records (the v1 HTTP routes) uses [`Self::all_v1`].
     pub fn all() -> Vec<RelationKind> {
+        let mut out = Self::all_v1();
+        out.extend([
+            Self::DependsOn(DependencySpec {
+                constraint: crate::Constraint::Any,
+                role: crate::DepRole::ChildPlaybook,
+                optional: false,
+                templated: false,
+                via: String::new(),
+            }),
+            Self::Produces,
+            Self::Consumes,
+        ]);
+        out
+    }
+
+    /// The kinds a v1.0.x reader can deserialize, with the same representative
+    /// `References` payload as [`Self::all`].
+    pub fn all_v1() -> Vec<RelationKind> {
         vec![
             Self::Invokes,
             Self::DerivesFrom,
@@ -154,6 +188,21 @@ impl RelationKind {
             Self::Annotates,
             Self::References(ForeignKey::many_to_one("id")),
         ]
+    }
+
+    /// Whether this kind is a v2 addition (§2.1) that a v1.0.x reader rejects.
+    ///
+    /// The store refuses to write a v2 kind unless `CATALOG_V2_WRITES=on` (§3.5).
+    pub fn is_v2(&self) -> bool {
+        match self {
+            Self::Invokes
+            | Self::DerivesFrom
+            | Self::Supersedes
+            | Self::Requires
+            | Self::Annotates
+            | Self::References(_) => false,
+            Self::DependsOn(_) | Self::Produces | Self::Consumes => true,
+        }
     }
 
     /// The **kind label**, independent of any payload.
@@ -172,6 +221,9 @@ impl RelationKind {
             Self::Requires => "requires",
             Self::Annotates => "annotates",
             Self::References(_) => "references",
+            Self::DependsOn(_) => "depends_on",
+            Self::Produces => "produces",
+            Self::Consumes => "consumes",
         }
     }
 
@@ -179,6 +231,14 @@ impl RelationKind {
     pub fn foreign_key(&self) -> Option<&ForeignKey> {
         match self {
             Self::References(fk) => Some(fk),
+            _ => None,
+        }
+    }
+
+    /// The dependency payload, when this is a `DependsOn`.
+    pub fn dependency(&self) -> Option<&DependencySpec> {
+        match self {
+            Self::DependsOn(d) => Some(d),
             _ => None,
         }
     }
@@ -191,7 +251,8 @@ impl RelationKind {
 /// Treating a declared edge as an observed one is the existence-vs-reachability
 /// conflation that has produced a string of false-clean readings in this codebase:
 /// a thing can be declared, registered and documented, and never run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// ⚠ NOT `Copy` since `Resolved` carries a `Digest` (an owned string). Callers clone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum Provenance {
     /// Stated in the resource's own source, as a first-class declaration.
@@ -200,6 +261,14 @@ pub enum Provenance {
     Extracted { at: i64 },
     /// Inferred from a real execution.
     Observed { execution_id: i64 },
+    /// **v2.** Written by resolution: the pinned edge a lock recorded (§2.6). `at`
+    /// is epoch micros UTC; `lock` is the digest of the lock that pinned it. It sits
+    /// next to the unpinned declared edge, never replacing it (the target version
+    /// is part of the edge identity, so both coexist).
+    ///
+    /// ⚠ Reader-only in this release: the store refuses to write it unless
+    /// `CATALOG_V2_WRITES=on` (§3.5).
+    Resolved { at: i64, lock: Digest },
 }
 
 impl Provenance {
@@ -207,8 +276,19 @@ impl Provenance {
     ///
     /// Only `Observed` qualifies. A declared or extracted edge is a claim about
     /// intent; it may name a resource that does not exist.
+    ///
+    /// `Resolved` does **not** qualify: a resolver pinning a dependency is a claim
+    /// about which version *would* run, made without running anything.
     pub fn is_evidence_of_execution(&self) -> bool {
         matches!(self, Self::Observed { .. })
+    }
+
+    /// Whether this provenance is a v2 addition (§2.1) that a v1.0.x reader rejects.
+    pub fn is_v2(&self) -> bool {
+        match self {
+            Self::Declared | Self::Extracted { .. } | Self::Observed { .. } => false,
+            Self::Resolved { .. } => true,
+        }
     }
 }
 
@@ -245,6 +325,12 @@ impl Relation {
     /// Callers that care ask.
     pub fn is_self_edge(&self) -> bool {
         self.from_entity == self.to_entity
+    }
+
+    /// Whether this edge uses any v2 variant (kind or provenance) and so cannot be
+    /// read by a v1.0.x binary.
+    pub fn is_v2(&self) -> bool {
+        self.kind.is_v2() || self.discovered_by.is_v2()
     }
 }
 
@@ -307,7 +393,7 @@ mod tests {
     fn every_relation_kind_round_trips() {
         assert_eq!(
             RelationKind::all().len(),
-            6,
+            9,
             "all() must list every variant; a missing one would make this loop \
              silently cover less than it claims"
         );
@@ -331,6 +417,9 @@ mod tests {
                 RelationKind::Requires => true,
                 RelationKind::Annotates => true,
                 RelationKind::References(_) => true,
+                RelationKind::DependsOn(_) => true,
+                RelationKind::Produces => true,
+                RelationKind::Consumes => true,
             };
             assert!(covered);
         }
@@ -364,6 +453,94 @@ mod tests {
 
         let other = rel(RelationKind::Invokes, Provenance::Declared);
         assert!(!other.is_self_edge());
+    }
+
+    fn dep(constraint: crate::Constraint) -> DependencySpec {
+        DependencySpec {
+            constraint,
+            role: crate::DepRole::WasmPlugin,
+            optional: true,
+            templated: false,
+            via: "workflow step \"s\", tool \"t1\"".into(),
+        }
+    }
+
+    #[test]
+    fn the_v2_variants_have_pinned_wire_forms_and_round_trip() {
+        let lock = Digest::sha256(b"lock");
+        let cases = [
+            (
+                rel(RelationKind::Produces, Provenance::Observed { execution_id: 5 }),
+                r#"{"from_entity":{"resource_type":"playbook","path":"parent","version":1},"to_entity":{"resource_type":"playbook","path":"child"},"kind":"produces","discovered_by":{"by":"observed","execution_id":5}}"#.to_string(),
+            ),
+            (
+                rel(RelationKind::Consumes, Provenance::Declared),
+                r#"{"from_entity":{"resource_type":"playbook","path":"parent","version":1},"to_entity":{"resource_type":"playbook","path":"child"},"kind":"consumes","discovered_by":{"by":"declared"}}"#.to_string(),
+            ),
+            (
+                rel(
+                    RelationKind::DependsOn(dep(crate::Constraint::Tag("prod".into()))),
+                    Provenance::Resolved { at: 9, lock: lock.clone() },
+                ),
+                format!(
+                    r#"{{"from_entity":{{"resource_type":"playbook","path":"parent","version":1}},"to_entity":{{"resource_type":"playbook","path":"child"}},"kind":{{"depends_on":{{"constraint":{{"tag":"prod"}},"role":"wasm_plugin","optional":true,"templated":false,"via":"workflow step \"s\", tool \"t1\""}}}},"discovered_by":{{"by":"resolved","at":9,"lock":"{lock}"}}}}"#
+                ),
+            ),
+        ];
+        for (r, want) in cases {
+            assert_eq!(serde_json::to_string(&r).unwrap(), want);
+            let back: Relation = serde_json::from_str(&want).unwrap();
+            assert_eq!(back, r);
+            assert!(r.is_v2());
+        }
+    }
+
+    #[test]
+    fn v2_classification_is_exact() {
+        let v2: Vec<&str> = RelationKind::all()
+            .iter()
+            .filter(|k| k.is_v2())
+            .map(|k| k.discriminant())
+            .collect();
+        assert_eq!(v2, ["depends_on", "produces", "consumes"]);
+        assert!(RelationKind::all_v1().iter().all(|k| !k.is_v2()));
+        assert_eq!(RelationKind::all_v1().len(), 6);
+        assert!(!Provenance::Declared.is_v2());
+        assert!(!Provenance::Extracted { at: 1 }.is_v2());
+        assert!(!Provenance::Observed { execution_id: 1 }.is_v2());
+        let resolved = Provenance::Resolved {
+            at: 1,
+            lock: Digest::sha256(b""),
+        };
+        assert!(resolved.is_v2());
+        assert!(
+            !resolved.is_evidence_of_execution(),
+            "a resolver pinning a version ran nothing"
+        );
+        // A v1 kind with a v2 provenance is still a v2 edge.
+        assert!(rel(RelationKind::Invokes, resolved).is_v2());
+        assert!(!rel(RelationKind::Invokes, Provenance::Declared).is_v2());
+    }
+
+    #[test]
+    fn the_depends_on_payload_is_not_part_of_the_kind_label() {
+        let a = RelationKind::DependsOn(dep(crate::Constraint::Any));
+        let b = RelationKind::DependsOn(dep(crate::Constraint::Revision(3)));
+        assert_ne!(a, b);
+        assert_eq!(a.discriminant(), b.discriminant());
+        assert_eq!(
+            a.dependency().map(|d| d.role),
+            Some(crate::DepRole::WasmPlugin)
+        );
+        assert_eq!(RelationKind::Invokes.dependency(), None);
+    }
+
+    #[test]
+    fn a_resolved_provenance_refuses_a_bad_lock_digest() {
+        let bad = r#"{"by":"resolved","at":1,"lock":"sha256:NOTHEX"}"#;
+        assert!(serde_json::from_str::<Provenance>(bad).is_err());
+        let missing = r#"{"by":"resolved","at":1}"#;
+        assert!(serde_json::from_str::<Provenance>(missing).is_err());
     }
 
     #[test]

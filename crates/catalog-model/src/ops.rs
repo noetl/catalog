@@ -210,6 +210,15 @@ pub struct RelationOp {
     /// Index + partition dimension: the edge's **source** path.
     pub from_path: String,
     pub op: RelationOpKind,
+    /// **v2 audit envelope** (§2.1): who wrote this op, from `X-NoETL-Actor`.
+    ///
+    /// ⚠⚠ Absent on the wire when `None` (`skip_serializing_if`), and v1 writes
+    /// always leave it `None`, so a v1 record is **byte-identical** to what v1.0.1
+    /// wrote (pinned by `catalog-store/tests/v1_wire_compat.rs`). A record that
+    /// carries it is unreadable by a v1.0.x binary (`deny_unknown_fields`), so the
+    /// store refuses to write `Some` unless `CATALOG_V2_WRITES=on` (§3.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 impl RelationOp {
@@ -243,6 +252,73 @@ impl RelationOp {
     /// Whether this is a reverse-edge row.
     pub fn is_reverse_edge(&self) -> bool {
         matches!(self.op, RelationOpKind::ReverseEdge { .. })
+    }
+
+    /// Whether a v1.0.x reader would **reject** this record: it carries an
+    /// `actor`, or asserts an edge with a v2 kind or provenance.
+    ///
+    /// `Retracted` and `ReverseEdge` carry the kind as a plain label string, so they
+    /// are v1-readable whatever label they name.
+    ///
+    /// # The v1 reader rejects a v2 edge
+    ///
+    /// Why reader-before-writer and `CATALOG_V2_WRITES` are mandatory
+    /// (design/unified-catalog.md §3.5, ADR-4): the v1.0.1 serde shapes refuse every
+    /// v2 record outright. Below, `V1Op`/`V1Kind` are the v1.0.1 envelope and kind
+    /// definitions, trimmed to what this example needs (the full verbatim copy is in
+    /// `catalog-store/tests/v1_reader_rejects_v2_records.rs`).
+    ///
+    /// ```
+    /// use catalog_model::ops::{RelationOp, RelationOpKind};
+    /// use catalog_model::{EntityRef, Provenance, Relation, RelationKind};
+    /// use serde::Deserialize;
+    ///
+    /// // v1.0.1: `#[serde(deny_unknown_fields)] struct RelationOp { op_seq, from_path, op }`
+    /// #[derive(Deserialize)]
+    /// #[serde(deny_unknown_fields)]
+    /// #[allow(dead_code)]
+    /// struct V1Op { op_seq: u64, from_path: String, op: V1OpKind }
+    /// #[derive(Deserialize)]
+    /// #[serde(tag = "op", rename_all = "snake_case")]
+    /// #[allow(dead_code)]
+    /// enum V1OpKind { Asserted(V1Rel) }
+    /// #[derive(Deserialize)]
+    /// #[allow(dead_code)]
+    /// struct V1Rel { from_entity: serde_json::Value, to_entity: serde_json::Value, kind: V1Kind, discovered_by: serde_json::Value }
+    /// #[derive(Deserialize)]
+    /// #[serde(rename_all = "snake_case")]
+    /// #[allow(dead_code)]
+    /// enum V1Kind { Invokes, DerivesFrom, Supersedes, Requires, Annotates, References(serde_json::Value) }
+    ///
+    /// let op = |kind, actor: Option<&str>| RelationOp {
+    ///     op_seq: 1,
+    ///     from_path: "a/b".into(),
+    ///     op: RelationOpKind::Asserted(Box::new(Relation::new(
+    ///         EntityRef::pinned("playbook", "a/b", 1),
+    ///         EntityRef::latest("playbook", "a/c"),
+    ///         kind,
+    ///         Provenance::Declared,
+    ///     ))),
+    ///     actor: actor.map(str::to_string),
+    /// };
+    /// let v1_reads = |o: &RelationOp| {
+    ///     serde_json::from_str::<V1Op>(&serde_json::to_string(o).unwrap()).is_ok()
+    /// };
+    ///
+    /// let v1 = op(RelationKind::Invokes, None);
+    /// assert!(!v1.is_v2() && v1_reads(&v1));
+    ///
+    /// for v2 in [op(RelationKind::Produces, None), op(RelationKind::Invokes, Some("token:x"))] {
+    ///     assert!(v2.is_v2());
+    ///     assert!(!v1_reads(&v2), "a v1.0.x binary cannot read this record");
+    /// }
+    /// ```
+    pub fn is_v2(&self) -> bool {
+        self.actor.is_some()
+            || match &self.op {
+                RelationOpKind::Asserted(r) => r.is_v2(),
+                RelationOpKind::Retracted { .. } | RelationOpKind::ReverseEdge { .. } => false,
+            }
     }
 }
 

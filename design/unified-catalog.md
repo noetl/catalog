@@ -239,6 +239,9 @@ pub struct DependencySpec {                  // payload of RelationKind::Depends
     pub via: String,                         // "workflow step \"s\", tool \"t1\"" (existing catalog_extract::Via::location)
 }
 pub enum Constraint { Any, Revision(u32), Semver(semver::VersionReq), Tag(String), Digest(Digest) }
+// PR 6 wire forms (catalog_model::deps): "any" | {"revision":3} | {"semver":"^1.4"} | {"tag":"prod"} | {"digest":"sha256:…"};
+// DepRole is snake_case ("child_playbook", …). Revision is a bare u32 and Tag is stored as written (no validation on read);
+// the resolver (PR 8) applies the selector rules.
 
 pub struct Lock {                            // resource_type "lock", path "<ns>/locks/<root path without its ns>", ns = root's namespace; content = canonical JSON
     pub format: String,                      // "noetl-lock/1"
@@ -465,6 +468,7 @@ Closure sizes are small: about 1,600 resources are expected (comment in `store.r
 
 - Records use `deny_unknown_fields` and tagged enums. **An old binary can't read a new variant or field.** Rollout therefore follows a fixed rule:
   - **Earlier reader step (Phase 1 release, PR 6):** the relation/provenance reader types ship first: `RelationKind::{DependsOn, Produces, Consumes}`, `Provenance::Resolved` and the optional `RelationOp.actor` envelope field (§2.1) become deserializable, and the store refuses to write them unless `CATALOG_V2_WRITES=on`. Phase 1 itself does not require that release to have reached every environment.
+    - *As built (PR 6):* the gate sits at the single c2 append point and runs before any row is written, so a refusal leaves neither a forward nor a reverse row. It refuses an `Asserted` record with a v2 kind or `Resolved` provenance, and any record with an envelope `actor`. The error is `invalid identifier: v2 write refused: …` (HTTP 400 via `catalog-api`). `Retracted` and `ReverseEdge` rows are **not** gated: they carry the kind as a plain string, so v1 can read them for any label, and retracting a v2 edge keeps the reverse index consistent. Only the exact value `on` enables writes, and `StoreConfig::with_v2_writes` overrides the environment. The v1 HTTP relation routes accept only v1 kinds.
   - **Release N (Phase 2a reader, PR 11):** adds the remaining reader types: `Entity.meta` with `#[serde(default)]`, `EntityOpKind::Lifecycle` and the optional `EntityOp.actor` / `AttributeOp.actor` envelope fields. Writes stay disabled behind `CATALOG_V2_WRITES=off`. Release N is the **first release that can read every persisted v2 variant**, and the Phase 2a exit criterion (§7) requires it to have run in every environment that shares the store root. So release N is the first point at which reading persisted v2 records is guaranteed everywhere, and it is the rollback floor once v2 writes are on.
   - **Release N+1 (Phase 2b writer):** flips the default only after N has run in every environment that shares the store root.
 - **Upcasting is read-time only.** v1.0.x `Registered` records without `meta` are presented in v2 views as `Lifecycle::Published`, with `canonical_digest` computed lazily from `content` when present. Otherwise the digest is absent and marked `digest_status: "legacy-raw-only"`. Nothing is rewritten in place, so the log stays append-only.

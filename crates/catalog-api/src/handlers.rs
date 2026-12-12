@@ -436,7 +436,7 @@ pub async fn retract_relation(
 ) -> ApiResult<Json<Removed>> {
     require_internal_token(&state, &headers)?;
     let kind = kind_from_label(&req.kind).ok_or_else(|| {
-        let known: Vec<&str> = catalog_model::RelationKind::all()
+        let known: Vec<&str> = catalog_model::RelationKind::all_v1()
             .iter()
             .map(|k| k.discriminant())
             .collect();
@@ -663,7 +663,7 @@ pub async fn assert_relation(
     // edge whose label nothing can query and whose retraction cannot match — the
     // silent-no-op shape `retract_relation` already guards.
     let kind = kind_from_label(&req.kind).ok_or_else(|| {
-        let known: Vec<&str> = catalog_model::RelationKind::all()
+        let known: Vec<&str> = catalog_model::RelationKind::all_v1()
             .iter()
             .map(|k| k.discriminant())
             .collect();
@@ -690,9 +690,14 @@ pub async fn assert_relation(
     Ok(Json(serde_json::json!({ "op_seq": op_seq })))
 }
 
+/// ⚠ v1 kinds only. The v1 relation routes are a v1 contract (§4.3: "v1 routes
+/// unchanged"): their body cannot carry a `DependencySpec`, and the v2 kinds
+/// (`depends_on`, `produces`, `consumes`) are written by the v2 API (PR 20) behind
+/// `CATALOG_V2_WRITES`. So a v2 label is refused here as an unknown kind (400), exactly
+/// as before this release, and never written with a placeholder payload.
 fn kind_from_label(label: &str) -> Option<catalog_model::RelationKind> {
     let want = label.trim().to_lowercase();
-    catalog_model::RelationKind::all()
+    catalog_model::RelationKind::all_v1()
         .into_iter()
         .find(|k| k.discriminant() == want)
 }

@@ -1,0 +1,500 @@
+//! Generator for the frozen v1.0.1 catalog store fixture.
+//!
+//! ⚠ This file is NOT compiled in the catalog workspace. It is kept, verbatim, as
+//! the record of how `crates/catalog-store/tests/fixtures/v1_0_1_store/` was produced.
+//! It was run ONCE as an integration test inside a throwaway checkout of the
+//! `v1.0.1` tag (see `README.md` next to this file):
+//!
+//! ```text
+//! git worktree add --detach /tmp/catalog-v101 v1.0.1
+//! cp v1_0_1_store_generator.rs.txt /tmp/catalog-v101/crates/catalog-store/tests/gen_v1_0_1_fixture.rs
+//! cd /tmp/catalog-v101
+//! V101_FIXTURE_OUT=/tmp/v101-out cargo test -p catalog-store --test gen_v1_0_1_fixture -- --nocapture
+//! ```
+//!
+//! It writes, under `$V101_FIXTURE_OUT`:
+//!
+//! * `store/` — the EHDB store root written by the v1.0.1 `CatalogStore`;
+//! * `expected_fold.json` — every fold the v1.0.1 code answers over that store,
+//!   read back from a **reopened** store (so the snapshot is what v1.0.1 itself
+//!   reads after a restart, not what it held in memory);
+//! * `v1_relation_ops.jsonl` — one serialized `RelationOp` per line, covering every
+//!   v1 relation kind, every v1 provenance, a retraction and both reverse-edge
+//!   polarities: the exact v1.0.1 wire bytes of the c2 record.
+//!
+//! The snapshot shape (`snapshot()` below) is duplicated in
+//! `tests/v1_0_1_fixture_reopen.rs`; the two must stay in step.
+
+use catalog_model::{
+    Attribute, AttributeValue, Cardinality, Entity, EntityRef, ForeignKey, Provenance,
+    ReferentialAction, Relation, RelationKind, ResourceType,
+};
+use catalog_store::{CatalogStore, RelationOp, RelationOpKind, StoreConfig};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+/// Every path the snapshot reads, including edge targets that are never registered.
+const PATHS: &[&str] = &[
+    "fixtures/parent",
+    "fixtures/child",
+    "fixtures/multi",
+    "fixtures/gone",
+    "fixtures/restored",
+    "fixtures/sourced",
+    "fixtures/unregistered_target",
+    "fixtures/retracted_target",
+    "keychain/openai",
+    "automation/agents/mcp/firestore",
+    "adiona/category/10",
+    "adiona/category/11",
+    "adiona/trip/100",
+    "docs/parent_notes",
+];
+
+const TYPES: &[&str] = &["playbook", "credential", "mcp", "table", "memory", "nope"];
+
+const ATTR_NAMES: &[&str] = &[
+    "labels.team",
+    "labels.tier",
+    "category_name",
+    "uses_credential.openai",
+    "uses_tool.http",
+    "exposed_in_ui",
+    "weight",
+    "gone_attr",
+];
+
+fn entity(rt: &str, path: &str, version: u32, content: Option<&str>) -> Entity {
+    Entity {
+        resource_type: rt.into(),
+        path: path.into(),
+        version,
+        entity_id: 1000 + version as i64,
+        content: content.map(str::to_string),
+        content_sha256: format!("{version:064}"),
+        archived_at: None,
+    }
+}
+
+fn rel(from: EntityRef, to: EntityRef, kind: RelationKind, p: Provenance) -> Relation {
+    Relation::new(from, to, kind, p)
+}
+
+/// The fold snapshot. ⚠ Duplicated in `tests/v1_0_1_fixture_reopen.rs`.
+pub fn snapshot(s: &CatalogStore) -> Value {
+    let mut paths = serde_json::Map::new();
+    for p in PATHS {
+        let attrs: Vec<Value> = s
+            .attributes_all_langs(p)
+            .expect("attributes_all_langs")
+            .into_iter()
+            .map(|((name, lang), a)| json!([name, lang, a]))
+            .collect();
+        paths.insert(
+            (*p).to_string(),
+            json!({
+                "versions": s.versions(p).expect("versions"),
+                "latest": s.latest(p).expect("latest"),
+                "attributes": s.attributes(p).expect("attributes"),
+                "attributes_all_langs": attrs,
+                "attributes_in_de": s.attributes_in(p, "de").expect("attributes_in"),
+                "languages_of": s.languages_of(p).expect("languages_of"),
+                "relations_from": s.relations_from(p).expect("relations_from"),
+                "relations_to": s.relations_to(p).expect("relations_to"),
+            }),
+        );
+    }
+    let mut of_type = serde_json::Map::new();
+    for t in TYPES {
+        of_type.insert(
+            (*t).to_string(),
+            json!(s.resources_of_type(t).expect("resources_of_type")),
+        );
+    }
+    let mut with_attr = serde_json::Map::new();
+    for a in ATTR_NAMES {
+        with_attr.insert(
+            (*a).to_string(),
+            json!(s.resources_with_attribute(a).expect("resources_with_attribute")),
+        );
+    }
+    let mut type_decl = serde_json::Map::new();
+    for t in TYPES {
+        type_decl.insert(
+            (*t).to_string(),
+            json!(s.resource_type(t).expect("resource_type")),
+        );
+    }
+    json!({
+        "paths": paths,
+        "resources_of_type": of_type,
+        "resources_with_attribute": with_attr,
+        "resource_types": s.resource_types().expect("resource_types"),
+        "resource_type": type_decl,
+    })
+}
+
+fn populate(s: &mut CatalogStore) {
+    // --- types -------------------------------------------------------------
+    s.declare_type(ResourceType::new("playbook", true, true))
+        .unwrap();
+    s.declare_type(ResourceType::new("credential", false, false))
+        .unwrap();
+    s.declare_type(ResourceType::new("mcp", true, true)).unwrap();
+    s.declare_type(
+        ResourceType::new("table", false, true)
+            .with_attribute_schema(json!({"category_name": "text"})),
+    )
+    .unwrap();
+    s.declare_type(ResourceType::new("memory", false, true).specializing("playbook"))
+        .unwrap();
+    // A re-declaration: the later one must win the fold.
+    s.declare_type(ResourceType::new("mcp", true, false)).unwrap();
+
+    // --- entities ----------------------------------------------------------
+    s.register(entity("playbook", "fixtures/parent", 1, Some("v: 1\n")))
+        .unwrap();
+    s.register(entity("playbook", "fixtures/parent", 2, Some("v: 2\n")))
+        .unwrap();
+    s.register(entity("playbook", "fixtures/child", 1, None))
+        .unwrap();
+    // Two versions, the first archived: the path stays live at v2.
+    s.register(entity("playbook", "fixtures/multi", 1, None))
+        .unwrap();
+    s.register(entity("playbook", "fixtures/multi", 2, None))
+        .unwrap();
+    s.archive("fixtures/multi", 1, 1_700_000_000_000_001)
+        .unwrap();
+    // Every version archived: the path leaves the type listing.
+    s.register(entity("playbook", "fixtures/gone", 1, None))
+        .unwrap();
+    s.archive("fixtures/gone", 1, 1_700_000_000_000_002)
+        .unwrap();
+    // Archived then restored.
+    s.register(entity("playbook", "fixtures/restored", 1, None))
+        .unwrap();
+    s.archive("fixtures/restored", 1, 1_700_000_000_000_003)
+        .unwrap();
+    s.restore("fixtures/restored", 1).unwrap();
+    s.register(entity("credential", "keychain/openai", 1, None))
+        .unwrap();
+    s.register(entity("mcp", "automation/agents/mcp/firestore", 1, None))
+        .unwrap();
+    for p in ["adiona/category/10", "adiona/category/11"] {
+        s.register(entity("table", p, 1, None)).unwrap();
+    }
+    s.register(entity("table", "adiona/trip/100", 1, None))
+        .unwrap();
+    s.register(entity("memory", "docs/parent_notes", 1, None))
+        .unwrap();
+
+    // Registration from source, through v1.0.1's own extractor.
+    let src = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: sourced
+  path: fixtures/sourced
+  labels:
+    team: data
+workflow:
+  - step: start
+    tool:
+      - name: call_child
+        kind: playbook
+        path: fixtures/child
+      - name: fetch
+        kind: http
+        auth:
+          credential: openai
+"#;
+    s.register_from_source(
+        entity("playbook", "fixtures/sourced", 1, Some(src)),
+        src,
+        1_700_000_000,
+    )
+    .unwrap();
+
+    // --- attributes --------------------------------------------------------
+    let p = "fixtures/parent";
+    s.set_attribute(p, Attribute::new(1002, "labels.team", AttributeValue::Text("data".into())))
+        .unwrap();
+    s.set_attribute(p, Attribute::new(1002, "labels.tier", AttributeValue::Text("dev".into())))
+        .unwrap();
+    // Overwrite: the later value must win.
+    s.set_attribute(p, Attribute::new(1002, "labels.tier", AttributeValue::Text("prod".into())))
+        .unwrap();
+    s.set_attribute(p, Attribute::new(1002, "exposed_in_ui", AttributeValue::Flag(true)))
+        .unwrap();
+    s.set_attribute(p, Attribute::new(1002, "weight", AttributeValue::Measure(2.5)))
+        .unwrap();
+    s.set_attribute(
+        p,
+        Attribute::new(1002, "uses_tool.http", AttributeValue::Flag(true)),
+    )
+    .unwrap();
+    s.set_attribute(
+        p,
+        Attribute::new(
+            1002,
+            "uses_credential.openai",
+            AttributeValue::Ref(EntityRef::latest("credential", "keychain/openai")),
+        ),
+    )
+    .unwrap();
+    s.set_attribute(
+        p,
+        Attribute::new(
+            1002,
+            "doc",
+            AttributeValue::Json(json!({"k": [1, "two", null], "nested": {"b": false}})),
+        ),
+    )
+    .unwrap();
+    s.set_attribute(
+        p,
+        Attribute::new(1002, "registered_at", AttributeValue::Timestamp(1_700_000_000_000_000)),
+    )
+    .unwrap();
+    // Set then unset: present in the log, absent from the fold and the reverse index.
+    s.set_attribute(p, Attribute::new(1002, "gone_attr", AttributeValue::Integer(1)))
+        .unwrap();
+    s.unset_attribute(p, "gone_attr").unwrap();
+
+    // Localized: neutral + en + de + fr, then fr unset.
+    let c = "adiona/category/10";
+    s.set_attribute(
+        c,
+        Attribute::new(1001, "category_name", AttributeValue::Text("Category".into())),
+    )
+    .unwrap();
+    for (lang, v) in [("en", "Hotels"), ("DE", "Hotels-de"), ("fr", "Hôtels")] {
+        s.set_attribute(
+            c,
+            Attribute::localized(1001, "category_name", AttributeValue::Text(v.into()), lang),
+        )
+        .unwrap();
+    }
+    s.unset_localized_attribute(c, "category_name", "fr").unwrap();
+    s.set_attribute(
+        "adiona/category/11",
+        Attribute::localized(1001, "category_name", AttributeValue::Text("Flüge".into()), "de"),
+    )
+    .unwrap();
+    s.set_attribute(
+        "fixtures/child",
+        Attribute::new(1001, "labels.team", AttributeValue::Text("ml".into())),
+    )
+    .unwrap();
+
+    // --- relations: every v1 kind, every v1 provenance ---------------------
+    let parent2 = EntityRef::pinned("playbook", "fixtures/parent", 2);
+    s.assert_relation(rel(
+        parent2.clone(),
+        EntityRef::latest("playbook", "fixtures/child"),
+        RelationKind::Invokes,
+        Provenance::Extracted { at: 1_700_000_000_000_000 },
+    ))
+    .unwrap();
+    s.assert_relation(rel(
+        parent2.clone(),
+        EntityRef::pinned("mcp", "automation/agents/mcp/firestore", 1),
+        RelationKind::Invokes,
+        Provenance::Observed { execution_id: 9_001 },
+    ))
+    .unwrap();
+    s.assert_relation(rel(
+        parent2.clone(),
+        EntityRef::latest("credential", "keychain/openai"),
+        RelationKind::Requires,
+        Provenance::Declared,
+    ))
+    .unwrap();
+    s.assert_relation(rel(
+        parent2.clone(),
+        EntityRef::pinned("playbook", "fixtures/parent", 1),
+        RelationKind::Supersedes,
+        Provenance::Declared,
+    ))
+    .unwrap();
+    s.assert_relation(rel(
+        EntityRef::pinned("playbook", "fixtures/multi", 2),
+        EntityRef::pinned("playbook", "fixtures/parent", 2),
+        RelationKind::DerivesFrom,
+        Provenance::Extracted { at: 7 },
+    ))
+    .unwrap();
+    s.assert_relation(rel(
+        EntityRef::pinned("memory", "docs/parent_notes", 1),
+        EntityRef::latest("playbook", "fixtures/parent"),
+        RelationKind::Annotates,
+        Provenance::Declared,
+    ))
+    .unwrap();
+    // An edge to a path that was never registered: recorded, not refused.
+    s.assert_relation(rel(
+        parent2.clone(),
+        EntityRef::latest("playbook", "fixtures/unregistered_target"),
+        RelationKind::Invokes,
+        Provenance::Extracted { at: 1 },
+    ))
+    .unwrap();
+    // Foreign keys.
+    s.assert_relation(rel(
+        EntityRef::pinned("table", "adiona/category/11", 1),
+        EntityRef::pinned("table", "adiona/category/10", 1),
+        RelationKind::References(
+            ForeignKey::many_to_one("master_category_id")
+                .optional()
+                .named("r_category_master")
+                .on_delete(ReferentialAction::Cascade),
+        ),
+        Provenance::Declared,
+    ))
+    .unwrap();
+    s.assert_relation(rel(
+        EntityRef::pinned("table", "adiona/trip/100", 1),
+        EntityRef::pinned("table", "adiona/category/10", 1),
+        RelationKind::References(ForeignKey {
+            nullable: false,
+            cardinality: Cardinality::ManyToMany,
+            on_delete: ReferentialAction::SetNull,
+            columns: vec!["trip_id".into(), "category_id".into()],
+            constraint_name: None,
+        }),
+        Provenance::Observed { execution_id: 42 },
+    ))
+    .unwrap();
+    // The same FK re-asserted with corrected metadata: one edge, newest payload.
+    s.assert_relation(rel(
+        EntityRef::pinned("table", "adiona/trip/100", 1),
+        EntityRef::pinned("table", "adiona/category/10", 1),
+        RelationKind::References(ForeignKey {
+            nullable: true,
+            cardinality: Cardinality::ManyToMany,
+            on_delete: ReferentialAction::Restrict,
+            columns: vec!["trip_id".into(), "category_id".into()],
+            constraint_name: Some("r_trip_category".into()),
+        }),
+        Provenance::Extracted { at: 1_700_000_000_000_009 },
+    ))
+    .unwrap();
+    // A retracted edge.
+    s.assert_relation(rel(
+        parent2.clone(),
+        EntityRef::latest("playbook", "fixtures/retracted_target"),
+        RelationKind::Invokes,
+        Provenance::Declared,
+    ))
+    .unwrap();
+    s.retract_relation(
+        "fixtures/parent",
+        EntityRef::latest("playbook", "fixtures/retracted_target"),
+        "invokes",
+    )
+    .unwrap();
+}
+
+/// Every v1 `RelationOp` shape, with fixed `op_seq`s, for the wire golden file.
+fn v1_relation_ops() -> Vec<RelationOp> {
+    let from = EntityRef::pinned("playbook", "a/parent", 3);
+    let to = EntityRef::latest("playbook", "a/child");
+    let mut kinds = vec![
+        RelationKind::Invokes,
+        RelationKind::DerivesFrom,
+        RelationKind::Supersedes,
+        RelationKind::Requires,
+        RelationKind::Annotates,
+        RelationKind::References(ForeignKey::many_to_one("id")),
+        RelationKind::References(
+            ForeignKey::many_to_one("master_id")
+                .optional()
+                .named("r_master")
+                .on_delete(ReferentialAction::SetDefault),
+        ),
+    ];
+    let provs = [
+        Provenance::Declared,
+        Provenance::Extracted { at: 1_700_000_000_000_000 },
+        Provenance::Observed { execution_id: 77 },
+    ];
+    let mut out = Vec::new();
+    let mut seq = 1;
+    for k in kinds.drain(..) {
+        for p in provs {
+            out.push(RelationOp {
+                op_seq: seq,
+                from_path: "a/parent".into(),
+                op: RelationOpKind::Asserted(Box::new(Relation::new(
+                    from.clone(),
+                    to.clone(),
+                    k.clone(),
+                    p,
+                ))),
+            });
+            seq += 1;
+        }
+    }
+    out.push(RelationOp {
+        op_seq: seq,
+        from_path: "a/parent".into(),
+        op: RelationOpKind::Retracted {
+            to: Box::new(EntityRef::pinned("playbook", "a/child", 2)),
+            kind: "invokes".into(),
+        },
+    });
+    seq += 1;
+    for live in [true, false] {
+        out.push(RelationOp {
+            op_seq: seq,
+            from_path: "a/parent".into(),
+            op: RelationOpKind::ReverseEdge {
+                index: "\u{1}to/a/child".into(),
+                from_path: "a/parent".into(),
+                kind: "references".into(),
+                live,
+            },
+        });
+        seq += 1;
+    }
+    out
+}
+
+#[test]
+fn generate_v1_0_1_fixture() {
+    let out = PathBuf::from(
+        std::env::var("V101_FIXTURE_OUT").expect("set V101_FIXTURE_OUT to an empty directory"),
+    );
+    let root = out.join("store");
+    assert!(!root.exists(), "{} must not exist yet", root.display());
+    // A small seal threshold so the fixture holds SEALED parts, a manifest and
+    // substrate objects as well as an unsealed `.active` tail — every on-disk shape
+    // a v1.0.1 store can be found in.
+    let write_cfg = StoreConfig::new(&root).with_seal_max_records(8);
+    // Reopened with the production default, as a later binary would.
+    let cfg = StoreConfig::new(&root);
+
+    {
+        let mut s = CatalogStore::open(&write_cfg).expect("open");
+        populate(&mut s);
+        s.tick().expect("tick");
+    } // dropped: the uploader drains and joins here.
+
+    // Read back from a REOPENED store: this is what v1.0.1 itself sees after restart.
+    let s = CatalogStore::open(&cfg).expect("reopen");
+    let snap = snapshot(&s);
+    drop(s);
+    std::fs::write(
+        out.join("expected_fold.json"),
+        serde_json::to_string_pretty(&snap).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let mut lines = String::new();
+    for op in v1_relation_ops() {
+        lines.push_str(&serde_json::to_string(&op).unwrap());
+        lines.push('\n');
+    }
+    std::fs::write(out.join("v1_relation_ops.jsonl"), lines).unwrap();
+    println!("wrote fixture under {}", out.display());
+}

@@ -418,6 +418,7 @@ mod tests {
                 RelationKind::Invokes,
                 Provenance::Declared,
             ))),
+            actor: None,
         };
         let pinned = RelationOp {
             op_seq: 2,
@@ -428,6 +429,7 @@ mod tests {
                 RelationKind::Invokes,
                 Provenance::Declared,
             ))),
+            actor: None,
         };
         assert_ne!(
             unpinned.edge_key(),

@@ -1,0 +1,1062 @@
+{
+  "paths": {
+    "adiona/category/10": {
+      "attributes": {
+        "category_name": {
+          "entity_id": 1001,
+          "name": "category_name",
+          "value": {
+            "type": "text",
+            "value": "Category"
+          }
+        }
+      },
+      "attributes_all_langs": [
+        [
+          "category_name",
+          null,
+          {
+            "entity_id": 1001,
+            "name": "category_name",
+            "value": {
+              "type": "text",
+              "value": "Category"
+            }
+          }
+        ],
+        [
+          "category_name",
+          "de",
+          {
+            "entity_id": 1001,
+            "lang": "de",
+            "name": "category_name",
+            "value": {
+              "type": "text",
+              "value": "Hotels-de"
+            }
+          }
+        ],
+        [
+          "category_name",
+          "en",
+          {
+            "entity_id": 1001,
+            "lang": "en",
+            "name": "category_name",
+            "value": {
+              "type": "text",
+              "value": "Hotels"
+            }
+          }
+        ]
+      ],
+      "attributes_in_de": {
+        "category_name": {
+          "entity_id": 1001,
+          "lang": "de",
+          "name": "category_name",
+          "value": {
+            "type": "text",
+            "value": "Hotels-de"
+          }
+        }
+      },
+      "languages_of": [
+        "de",
+        "en"
+      ],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "adiona/category/10",
+        "resource_type": "table",
+        "version": 1
+      },
+      "relations_from": [],
+      "relations_to": [
+        [
+          "adiona/category/11",
+          "references"
+        ],
+        [
+          "adiona/trip/100",
+          "references"
+        ]
+      ],
+      "versions": [
+        {
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "adiona/category/10",
+          "resource_type": "table",
+          "version": 1
+        }
+      ]
+    },
+    "adiona/category/11": {
+      "attributes": {},
+      "attributes_all_langs": [
+        [
+          "category_name",
+          "de",
+          {
+            "entity_id": 1001,
+            "lang": "de",
+            "name": "category_name",
+            "value": {
+              "type": "text",
+              "value": "Flüge"
+            }
+          }
+        ]
+      ],
+      "attributes_in_de": {
+        "category_name": {
+          "entity_id": 1001,
+          "lang": "de",
+          "name": "category_name",
+          "value": {
+            "type": "text",
+            "value": "Flüge"
+          }
+        }
+      },
+      "languages_of": [
+        "de"
+      ],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "adiona/category/11",
+        "resource_type": "table",
+        "version": 1
+      },
+      "relations_from": [
+        {
+          "discovered_by": {
+            "by": "declared"
+          },
+          "from_entity": {
+            "path": "adiona/category/11",
+            "resource_type": "table",
+            "version": 1
+          },
+          "kind": {
+            "references": {
+              "cardinality": "many_to_one",
+              "columns": [
+                "master_category_id"
+              ],
+              "constraint_name": "r_category_master",
+              "nullable": true,
+              "on_delete": "cascade"
+            }
+          },
+          "to_entity": {
+            "path": "adiona/category/10",
+            "resource_type": "table",
+            "version": 1
+          }
+        }
+      ],
+      "relations_to": [],
+      "versions": [
+        {
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "adiona/category/11",
+          "resource_type": "table",
+          "version": 1
+        }
+      ]
+    },
+    "adiona/trip/100": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "adiona/trip/100",
+        "resource_type": "table",
+        "version": 1
+      },
+      "relations_from": [
+        {
+          "discovered_by": {
+            "at": 1700000000000009,
+            "by": "extracted"
+          },
+          "from_entity": {
+            "path": "adiona/trip/100",
+            "resource_type": "table",
+            "version": 1
+          },
+          "kind": {
+            "references": {
+              "cardinality": "many_to_many",
+              "columns": [
+                "trip_id",
+                "category_id"
+              ],
+              "constraint_name": "r_trip_category",
+              "nullable": true,
+              "on_delete": "restrict"
+            }
+          },
+          "to_entity": {
+            "path": "adiona/category/10",
+            "resource_type": "table",
+            "version": 1
+          }
+        }
+      ],
+      "relations_to": [],
+      "versions": [
+        {
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "adiona/trip/100",
+          "resource_type": "table",
+          "version": 1
+        }
+      ]
+    },
+    "automation/agents/mcp/firestore": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "automation/agents/mcp/firestore",
+        "resource_type": "mcp",
+        "version": 1
+      },
+      "relations_from": [],
+      "relations_to": [
+        [
+          "fixtures/parent",
+          "invokes"
+        ]
+      ],
+      "versions": [
+        {
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "automation/agents/mcp/firestore",
+          "resource_type": "mcp",
+          "version": 1
+        }
+      ]
+    },
+    "docs/parent_notes": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "docs/parent_notes",
+        "resource_type": "memory",
+        "version": 1
+      },
+      "relations_from": [
+        {
+          "discovered_by": {
+            "by": "declared"
+          },
+          "from_entity": {
+            "path": "docs/parent_notes",
+            "resource_type": "memory",
+            "version": 1
+          },
+          "kind": "annotates",
+          "to_entity": {
+            "path": "fixtures/parent",
+            "resource_type": "playbook"
+          }
+        }
+      ],
+      "relations_to": [],
+      "versions": [
+        {
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "docs/parent_notes",
+          "resource_type": "memory",
+          "version": 1
+        }
+      ]
+    },
+    "fixtures/child": {
+      "attributes": {
+        "labels.team": {
+          "entity_id": 1001,
+          "name": "labels.team",
+          "value": {
+            "type": "text",
+            "value": "ml"
+          }
+        }
+      },
+      "attributes_all_langs": [
+        [
+          "labels.team",
+          null,
+          {
+            "entity_id": 1001,
+            "name": "labels.team",
+            "value": {
+              "type": "text",
+              "value": "ml"
+            }
+          }
+        ]
+      ],
+      "attributes_in_de": {
+        "labels.team": {
+          "entity_id": 1001,
+          "name": "labels.team",
+          "value": {
+            "type": "text",
+            "value": "ml"
+          }
+        }
+      },
+      "languages_of": [],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "fixtures/child",
+        "resource_type": "playbook",
+        "version": 1
+      },
+      "relations_from": [],
+      "relations_to": [
+        [
+          "fixtures/parent",
+          "invokes"
+        ],
+        [
+          "fixtures/sourced",
+          "invokes"
+        ]
+      ],
+      "versions": [
+        {
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "fixtures/child",
+          "resource_type": "playbook",
+          "version": 1
+        }
+      ]
+    },
+    "fixtures/gone": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": null,
+      "relations_from": [],
+      "relations_to": [],
+      "versions": []
+    },
+    "fixtures/multi": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+        "entity_id": 1002,
+        "path": "fixtures/multi",
+        "resource_type": "playbook",
+        "version": 2
+      },
+      "relations_from": [
+        {
+          "discovered_by": {
+            "at": 7,
+            "by": "extracted"
+          },
+          "from_entity": {
+            "path": "fixtures/multi",
+            "resource_type": "playbook",
+            "version": 2
+          },
+          "kind": "derives_from",
+          "to_entity": {
+            "path": "fixtures/parent",
+            "resource_type": "playbook",
+            "version": 2
+          }
+        }
+      ],
+      "relations_to": [],
+      "versions": [
+        {
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+          "entity_id": 1002,
+          "path": "fixtures/multi",
+          "resource_type": "playbook",
+          "version": 2
+        }
+      ]
+    },
+    "fixtures/parent": {
+      "attributes": {
+        "doc": {
+          "entity_id": 1002,
+          "name": "doc",
+          "value": {
+            "type": "json",
+            "value": {
+              "k": [
+                1,
+                "two",
+                null
+              ],
+              "nested": {
+                "b": false
+              }
+            }
+          }
+        },
+        "exposed_in_ui": {
+          "entity_id": 1002,
+          "name": "exposed_in_ui",
+          "value": {
+            "type": "flag",
+            "value": true
+          }
+        },
+        "labels.team": {
+          "entity_id": 1002,
+          "name": "labels.team",
+          "value": {
+            "type": "text",
+            "value": "data"
+          }
+        },
+        "labels.tier": {
+          "entity_id": 1002,
+          "name": "labels.tier",
+          "value": {
+            "type": "text",
+            "value": "prod"
+          }
+        },
+        "registered_at": {
+          "entity_id": 1002,
+          "name": "registered_at",
+          "value": {
+            "type": "timestamp",
+            "value": 1700000000000000
+          }
+        },
+        "uses_credential.openai": {
+          "entity_id": 1002,
+          "name": "uses_credential.openai",
+          "value": {
+            "type": "ref",
+            "value": {
+              "path": "keychain/openai",
+              "resource_type": "credential"
+            }
+          }
+        },
+        "uses_tool.http": {
+          "entity_id": 1002,
+          "name": "uses_tool.http",
+          "value": {
+            "type": "flag",
+            "value": true
+          }
+        },
+        "weight": {
+          "entity_id": 1002,
+          "name": "weight",
+          "value": {
+            "type": "measure",
+            "value": 2.5
+          }
+        }
+      },
+      "attributes_all_langs": [
+        [
+          "doc",
+          null,
+          {
+            "entity_id": 1002,
+            "name": "doc",
+            "value": {
+              "type": "json",
+              "value": {
+                "k": [
+                  1,
+                  "two",
+                  null
+                ],
+                "nested": {
+                  "b": false
+                }
+              }
+            }
+          }
+        ],
+        [
+          "exposed_in_ui",
+          null,
+          {
+            "entity_id": 1002,
+            "name": "exposed_in_ui",
+            "value": {
+              "type": "flag",
+              "value": true
+            }
+          }
+        ],
+        [
+          "labels.team",
+          null,
+          {
+            "entity_id": 1002,
+            "name": "labels.team",
+            "value": {
+              "type": "text",
+              "value": "data"
+            }
+          }
+        ],
+        [
+          "labels.tier",
+          null,
+          {
+            "entity_id": 1002,
+            "name": "labels.tier",
+            "value": {
+              "type": "text",
+              "value": "prod"
+            }
+          }
+        ],
+        [
+          "registered_at",
+          null,
+          {
+            "entity_id": 1002,
+            "name": "registered_at",
+            "value": {
+              "type": "timestamp",
+              "value": 1700000000000000
+            }
+          }
+        ],
+        [
+          "uses_credential.openai",
+          null,
+          {
+            "entity_id": 1002,
+            "name": "uses_credential.openai",
+            "value": {
+              "type": "ref",
+              "value": {
+                "path": "keychain/openai",
+                "resource_type": "credential"
+              }
+            }
+          }
+        ],
+        [
+          "uses_tool.http",
+          null,
+          {
+            "entity_id": 1002,
+            "name": "uses_tool.http",
+            "value": {
+              "type": "flag",
+              "value": true
+            }
+          }
+        ],
+        [
+          "weight",
+          null,
+          {
+            "entity_id": 1002,
+            "name": "weight",
+            "value": {
+              "type": "measure",
+              "value": 2.5
+            }
+          }
+        ]
+      ],
+      "attributes_in_de": {
+        "doc": {
+          "entity_id": 1002,
+          "name": "doc",
+          "value": {
+            "type": "json",
+            "value": {
+              "k": [
+                1,
+                "two",
+                null
+              ],
+              "nested": {
+                "b": false
+              }
+            }
+          }
+        },
+        "exposed_in_ui": {
+          "entity_id": 1002,
+          "name": "exposed_in_ui",
+          "value": {
+            "type": "flag",
+            "value": true
+          }
+        },
+        "labels.team": {
+          "entity_id": 1002,
+          "name": "labels.team",
+          "value": {
+            "type": "text",
+            "value": "data"
+          }
+        },
+        "labels.tier": {
+          "entity_id": 1002,
+          "name": "labels.tier",
+          "value": {
+            "type": "text",
+            "value": "prod"
+          }
+        },
+        "registered_at": {
+          "entity_id": 1002,
+          "name": "registered_at",
+          "value": {
+            "type": "timestamp",
+            "value": 1700000000000000
+          }
+        },
+        "uses_credential.openai": {
+          "entity_id": 1002,
+          "name": "uses_credential.openai",
+          "value": {
+            "type": "ref",
+            "value": {
+              "path": "keychain/openai",
+              "resource_type": "credential"
+            }
+          }
+        },
+        "uses_tool.http": {
+          "entity_id": 1002,
+          "name": "uses_tool.http",
+          "value": {
+            "type": "flag",
+            "value": true
+          }
+        },
+        "weight": {
+          "entity_id": 1002,
+          "name": "weight",
+          "value": {
+            "type": "measure",
+            "value": 2.5
+          }
+        }
+      },
+      "languages_of": [],
+      "latest": {
+        "content": "v: 2\n",
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+        "entity_id": 1002,
+        "path": "fixtures/parent",
+        "resource_type": "playbook",
+        "version": 2
+      },
+      "relations_from": [
+        {
+          "discovered_by": {
+            "by": "observed",
+            "execution_id": 9001
+          },
+          "from_entity": {
+            "path": "fixtures/parent",
+            "resource_type": "playbook",
+            "version": 2
+          },
+          "kind": "invokes",
+          "to_entity": {
+            "path": "automation/agents/mcp/firestore",
+            "resource_type": "mcp",
+            "version": 1
+          }
+        },
+        {
+          "discovered_by": {
+            "at": 1700000000000000,
+            "by": "extracted"
+          },
+          "from_entity": {
+            "path": "fixtures/parent",
+            "resource_type": "playbook",
+            "version": 2
+          },
+          "kind": "invokes",
+          "to_entity": {
+            "path": "fixtures/child",
+            "resource_type": "playbook"
+          }
+        },
+        {
+          "discovered_by": {
+            "by": "declared"
+          },
+          "from_entity": {
+            "path": "fixtures/parent",
+            "resource_type": "playbook",
+            "version": 2
+          },
+          "kind": "supersedes",
+          "to_entity": {
+            "path": "fixtures/parent",
+            "resource_type": "playbook",
+            "version": 1
+          }
+        },
+        {
+          "discovered_by": {
+            "at": 1,
+            "by": "extracted"
+          },
+          "from_entity": {
+            "path": "fixtures/parent",
+            "resource_type": "playbook",
+            "version": 2
+          },
+          "kind": "invokes",
+          "to_entity": {
+            "path": "fixtures/unregistered_target",
+            "resource_type": "playbook"
+          }
+        },
+        {
+          "discovered_by": {
+            "by": "declared"
+          },
+          "from_entity": {
+            "path": "fixtures/parent",
+            "resource_type": "playbook",
+            "version": 2
+          },
+          "kind": "requires",
+          "to_entity": {
+            "path": "keychain/openai",
+            "resource_type": "credential"
+          }
+        }
+      ],
+      "relations_to": [
+        [
+          "docs/parent_notes",
+          "annotates"
+        ],
+        [
+          "fixtures/multi",
+          "derives_from"
+        ],
+        [
+          "fixtures/parent",
+          "supersedes"
+        ]
+      ],
+      "versions": [
+        {
+          "content": "v: 1\n",
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "fixtures/parent",
+          "resource_type": "playbook",
+          "version": 1
+        },
+        {
+          "content": "v: 2\n",
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+          "entity_id": 1002,
+          "path": "fixtures/parent",
+          "resource_type": "playbook",
+          "version": 2
+        }
+      ]
+    },
+    "fixtures/restored": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "fixtures/restored",
+        "resource_type": "playbook",
+        "version": 1
+      },
+      "relations_from": [],
+      "relations_to": [],
+      "versions": []
+    },
+    "fixtures/retracted_target": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": null,
+      "relations_from": [],
+      "relations_to": [],
+      "versions": []
+    },
+    "fixtures/sourced": {
+      "attributes": {
+        "labels.team": {
+          "entity_id": 1001,
+          "name": "labels.team",
+          "value": {
+            "type": "text",
+            "value": "data"
+          }
+        }
+      },
+      "attributes_all_langs": [
+        [
+          "labels.team",
+          null,
+          {
+            "entity_id": 1001,
+            "name": "labels.team",
+            "value": {
+              "type": "text",
+              "value": "data"
+            }
+          }
+        ]
+      ],
+      "attributes_in_de": {
+        "labels.team": {
+          "entity_id": 1001,
+          "name": "labels.team",
+          "value": {
+            "type": "text",
+            "value": "data"
+          }
+        }
+      },
+      "languages_of": [],
+      "latest": {
+        "content": "\napiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: sourced\n  path: fixtures/sourced\n  labels:\n    team: data\nworkflow:\n  - step: start\n    tool:\n      - name: call_child\n        kind: playbook\n        path: fixtures/child\n      - name: fetch\n        kind: http\n        auth:\n          credential: openai\n",
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "fixtures/sourced",
+        "resource_type": "playbook",
+        "version": 1
+      },
+      "relations_from": [
+        {
+          "discovered_by": {
+            "at": 1700000000,
+            "by": "extracted"
+          },
+          "from_entity": {
+            "path": "fixtures/sourced",
+            "resource_type": "playbook",
+            "version": 1
+          },
+          "kind": "invokes",
+          "to_entity": {
+            "path": "fixtures/child",
+            "resource_type": "playbook"
+          }
+        }
+      ],
+      "relations_to": [],
+      "versions": [
+        {
+          "content": "\napiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: sourced\n  path: fixtures/sourced\n  labels:\n    team: data\nworkflow:\n  - step: start\n    tool:\n      - name: call_child\n        kind: playbook\n        path: fixtures/child\n      - name: fetch\n        kind: http\n        auth:\n          credential: openai\n",
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "fixtures/sourced",
+          "resource_type": "playbook",
+          "version": 1
+        }
+      ]
+    },
+    "fixtures/unregistered_target": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": null,
+      "relations_from": [],
+      "relations_to": [
+        [
+          "fixtures/parent",
+          "invokes"
+        ]
+      ],
+      "versions": []
+    },
+    "keychain/openai": {
+      "attributes": {},
+      "attributes_all_langs": [],
+      "attributes_in_de": {},
+      "languages_of": [],
+      "latest": {
+        "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "entity_id": 1001,
+        "path": "keychain/openai",
+        "resource_type": "credential",
+        "version": 1
+      },
+      "relations_from": [],
+      "relations_to": [
+        [
+          "fixtures/parent",
+          "requires"
+        ]
+      ],
+      "versions": [
+        {
+          "content_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "entity_id": 1001,
+          "path": "keychain/openai",
+          "resource_type": "credential",
+          "version": 1
+        }
+      ]
+    }
+  },
+  "resource_type": {
+    "credential": {
+      "catalogued": false,
+      "executable": false,
+      "name": "credential"
+    },
+    "mcp": {
+      "catalogued": false,
+      "executable": true,
+      "name": "mcp"
+    },
+    "memory": {
+      "catalogued": true,
+      "executable": false,
+      "name": "memory",
+      "supertype": "playbook"
+    },
+    "nope": null,
+    "playbook": {
+      "catalogued": true,
+      "executable": true,
+      "name": "playbook"
+    },
+    "table": {
+      "attribute_schema": {
+        "category_name": "text"
+      },
+      "catalogued": true,
+      "executable": false,
+      "name": "table"
+    }
+  },
+  "resource_types": [
+    {
+      "catalogued": false,
+      "executable": false,
+      "name": "credential"
+    },
+    {
+      "catalogued": false,
+      "executable": true,
+      "name": "mcp"
+    },
+    {
+      "catalogued": true,
+      "executable": false,
+      "name": "memory",
+      "supertype": "playbook"
+    },
+    {
+      "catalogued": true,
+      "executable": true,
+      "name": "playbook"
+    },
+    {
+      "attribute_schema": {
+        "category_name": "text"
+      },
+      "catalogued": true,
+      "executable": false,
+      "name": "table"
+    }
+  ],
+  "resources_of_type": {
+    "credential": [
+      "keychain/openai"
+    ],
+    "mcp": [
+      "automation/agents/mcp/firestore"
+    ],
+    "memory": [
+      "docs/parent_notes"
+    ],
+    "nope": [],
+    "playbook": [
+      "fixtures/child",
+      "fixtures/multi",
+      "fixtures/parent",
+      "fixtures/restored",
+      "fixtures/sourced"
+    ],
+    "table": [
+      "adiona/category/10",
+      "adiona/category/11",
+      "adiona/trip/100"
+    ]
+  },
+  "resources_with_attribute": {
+    "category_name": [
+      "adiona/category/10",
+      "adiona/category/11"
+    ],
+    "exposed_in_ui": [
+      "fixtures/parent"
+    ],
+    "gone_attr": [],
+    "labels.team": [
+      "fixtures/child",
+      "fixtures/parent",
+      "fixtures/sourced"
+    ],
+    "labels.tier": [
+      "fixtures/parent"
+    ],
+    "uses_credential.openai": [
+      "fixtures/parent"
+    ],
+    "uses_tool.http": [
+      "fixtures/parent"
+    ],
+    "weight": [
+      "fixtures/parent"
+    ]
+  }
+}

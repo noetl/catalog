@@ -33,6 +33,30 @@ use std::time::Duration;
 /// replacement.
 pub const SEAL_MAX_AGE: Duration = Duration::from_secs(5);
 
+/// The environment variable that enables **v2 writes** (design/unified-catalog.md §3.5).
+///
+/// Accepted values: exactly `on` (surrounding ASCII whitespace ignored) enables v2
+/// writes. **Anything else — unset, empty, `off`, `ON`, `true`, `1` — leaves them
+/// off.** Matching is deliberately strict: the safe reading of a typo is "off".
+///
+/// It is read once, at [`CatalogStore::open`], and only when the [`StoreConfig`]
+/// carries no explicit [`StoreConfig::with_v2_writes`] override.
+///
+/// ⚠⚠ Turning it on is a **one-way storage step**. A v1.0.x binary cannot read a
+/// v2 relation record (`deny_unknown_fields`, tagged enums), so once one is written
+/// every binary that shares the store root must already be a v2 reader. That is why
+/// the reader ships first (PR 6 / release N) and the default flips only in the
+/// writer release (§3.5, ADR-4).
+pub const V2_WRITES_ENV: &str = "CATALOG_V2_WRITES";
+
+/// Whether a value of [`V2_WRITES_ENV`] enables v2 writes. `None` is "unset".
+///
+/// Pure, so the accepted spellings are tested without mutating the process
+/// environment (tests run in parallel).
+pub fn v2_writes_from_env_value(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("on")
+}
+
 /// Where the catalog's datasets live, and the knobs that are not safe to default.
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -53,6 +77,12 @@ pub struct StoreConfig {
     /// ~**4,096**, which a test cannot reach quickly — and an untested merge driver is
     /// one nobody can show works.
     pub seal_max_records: Option<u64>,
+
+    /// Whether this store may **write** v2 records (§3.5). `None`, the default,
+    /// means "read [`V2_WRITES_ENV`] at open"; `Some` overrides the environment.
+    ///
+    /// Reads are unaffected either way: a store always reads v2 records.
+    pub v2_writes: Option<bool>,
 }
 
 impl StoreConfig {
@@ -61,7 +91,24 @@ impl StoreConfig {
             root: root.into(),
             shard_count: 1,
             seal_max_records: None,
+            v2_writes: None,
         }
+    }
+
+    /// Enable or disable v2 writes explicitly, ignoring [`V2_WRITES_ENV`].
+    ///
+    /// The programmatic switch, so tests and embedders do not have to mutate the
+    /// process environment.
+    pub fn with_v2_writes(mut self, on: bool) -> Self {
+        self.v2_writes = Some(on);
+        self
+    }
+
+    /// The effective v2-writes setting: the override, else the environment.
+    fn resolve_v2_writes(&self) -> bool {
+        self.v2_writes.unwrap_or_else(|| {
+            v2_writes_from_env_value(std::env::var(V2_WRITES_ENV).ok().as_deref())
+        })
     }
 
     /// Override the records-per-part threshold. See [`StoreConfig::seal_max_records`].
@@ -105,6 +152,8 @@ pub struct CatalogStore {
     relations: L0Engine<RelationDataset>,
     types: L0Engine<TypeDataset>,
     shard_count: u32,
+    /// Resolved once at open; see [`V2_WRITES_ENV`].
+    v2_writes: bool,
 }
 
 type Result<T> = std::result::Result<T, CatalogError>;
@@ -147,7 +196,51 @@ impl CatalogStore {
             types: L0Engine::open(cfg.l0(TypeDataset::NAME), sub(TypeDataset::NAME)?)
                 .map_err(from_ehdb)?,
             shard_count: cfg.shard_count,
+            v2_writes: cfg.resolve_v2_writes(),
         })
+    }
+
+    /// Whether this store writes v2 records (resolved at open; see [`V2_WRITES_ENV`]).
+    pub fn v2_writes_enabled(&self) -> bool {
+        self.v2_writes
+    }
+
+    /// **The v2 write gate** (§3.5). Refuses a relation op a v1.0.x reader cannot
+    /// read — a v2 kind (`depends_on`, `produces`, `consumes`), `Provenance::Resolved`,
+    /// or an envelope `actor` — unless v2 writes are on.
+    ///
+    /// ⚠ Called before ANY append of a logical write, so a refusal leaves nothing
+    /// behind: no forward row, no reverse row.
+    ///
+    /// `InvalidIdentifier` ("the caller sent something the catalog refuses") rather
+    /// than `InvalidState`, because the refusal is about the record the caller sent,
+    /// and `catalog-api` classifies the `invalid identifier` prefix as 400, never 500.
+    fn check_v2_relation_write(&self, op: &RelationOp) -> Result<()> {
+        if self.v2_writes || !op.is_v2() {
+            return Ok(());
+        }
+        let what = match &op.op {
+            RelationOpKind::Asserted(r) if r.kind.is_v2() => {
+                format!("relation kind {:?}", r.kind.discriminant())
+            }
+            RelationOpKind::Asserted(r) if r.discovered_by.is_v2() => {
+                "provenance \"resolved\"".to_string()
+            }
+            _ => "an op envelope `actor`".to_string(),
+        };
+        Err(CatalogError::InvalidIdentifier(format!(
+            "v2 write refused: {what} is a v2 record that v1.0.x readers cannot read; \
+             v2 writes are off ({V2_WRITES_ENV} is not \"on\"). Enable them only after \
+             every binary sharing this store root is a v2 reader \
+             (design/unified-catalog.md §3.5)"
+        )))
+    }
+
+    /// The one place a c2 record is appended. Every relation write goes through it,
+    /// so the v2 gate cannot be bypassed by a new write path.
+    fn append_relation(&mut self, op: RelationOp) -> Result<u64> {
+        self.check_v2_relation_write(&op)?;
+        self.relations.append_writer_assigned(op).map_err(from_ehdb)
     }
 
     // --- writes -------------------------------------------------------------
@@ -420,6 +513,10 @@ impl CatalogStore {
     ///
     /// Forward first, for the same reason as the other two indexes: a crash between
     /// them leaves the forward answer complete and the caller list short by one.
+    ///
+    /// ⚠ A v2 edge (`depends_on`/`produces`/`consumes`, or `Provenance::Resolved`)
+    /// is refused unless v2 writes are on — see [`V2_WRITES_ENV`]. The gate runs on
+    /// the forward op before anything is appended.
     pub fn assert_relation(&mut self, rel: Relation) -> Result<u64> {
         let from = rel.from_entity.path.clone();
         let to = rel.to_entity.path.clone();
@@ -433,16 +530,15 @@ impl CatalogStore {
             op_seq: 0,
             from_path: from.clone(),
             op: RelationOpKind::Asserted(Box::new(rel)),
+            // v1 writes never carry an actor (§2.1), so the record stays
+            // byte-identical to v1.0.1's.
+            actor: None,
         };
-        let forward_seq = self
-            .relations
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)?;
+        let forward_seq = self.append_relation(op)?;
         self.write_reverse_edge(&to, &from, &kind, true)?;
         Ok(forward_seq)
     }
 
-    /// Retract an edge, tombstoning its reverse row so the caller list shrinks.
     /// Retract an edge, tombstoning its reverse row so the caller list shrinks.
     ///
     /// ⚠⚠ `kind` is the **discriminant label** (`"references"`, `"invokes"`), not a
@@ -452,6 +548,14 @@ impl CatalogStore {
     /// observed for real when the labels changed from `Debug` casing (`"Invokes"`) to
     /// the discriminant (`"invokes"`) — a retraction passing the old spelling appended
     /// a tombstone that matched nothing.
+    ///
+    /// # Not gated by `CATALOG_V2_WRITES`, deliberately
+    ///
+    /// A `Retracted` row and its `ReverseEdge` tombstone carry the kind as a plain
+    /// label **string**, so both are readable by a v1.0.x binary whatever label they
+    /// name — including `"depends_on"`. Retracting a v2 edge is therefore allowed with
+    /// the gate off: it can only shrink what a reader sees, and it keeps the reverse
+    /// index consistent with the forward fold (both rows are written, as for v1).
     pub fn retract_relation(
         &mut self,
         from_path: &str,
@@ -476,11 +580,9 @@ impl CatalogStore {
                 to: Box::new(to),
                 kind: kind.to_string(),
             },
+            actor: None,
         };
-        let forward_seq = self
-            .relations
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)?;
+        let forward_seq = self.append_relation(op)?;
         self.write_reverse_edge(&to_path, from_path, kind, false)?;
         Ok(forward_seq)
     }
@@ -502,8 +604,9 @@ impl CatalogStore {
                 kind: kind.to_string(),
                 live,
             },
+            actor: None,
         };
-        self.relations.append_writer_assigned(op).map_err(from_ehdb)
+        self.append_relation(op)
     }
 
     /// **Who calls this?** Every live source that points at `to_path`.
@@ -860,6 +963,8 @@ impl CatalogStore {
     }
 
     /// Every live outgoing edge from `from_path`.
+    ///
+    /// Reads v2 edges whatever [`V2_WRITES_ENV`] says: the gate is on writes only.
     pub fn relations_from(&self, from_path: &str) -> Result<Vec<Relation>> {
         let ops = self
             .relations
@@ -1122,5 +1227,103 @@ mod tests {
         ] {
             assert_eq!(from_ehdb(e.clone()).to_string(), e.to_string());
         }
+    }
+
+    #[test]
+    fn only_the_exact_value_on_enables_v2_writes() {
+        for on in ["on", " on", "on\n", "\ton "] {
+            assert!(v2_writes_from_env_value(Some(on)), "{on:?} must enable");
+        }
+        for off in [
+            None,
+            Some(""),
+            Some("off"),
+            Some("ON"),
+            Some("On"),
+            Some("true"),
+            Some("1"),
+            Some("yes"),
+            Some("o n"),
+        ] {
+            assert!(
+                !v2_writes_from_env_value(off),
+                "{off:?} must leave v2 writes off"
+            );
+        }
+    }
+
+    fn relation_op_count(s: &CatalogStore, key: &str) -> usize {
+        s.relations.read_index_after(key, 0).expect("read").len()
+    }
+
+    /// No public API sets `RelationOp.actor` yet (that is the v2 write API, PR 20),
+    /// so the envelope gate is exercised at the private choke point every c2 append
+    /// goes through.
+    #[test]
+    fn an_actor_on_a_relation_op_is_refused_unless_v2_writes_are_on() {
+        use catalog_model::{EntityRef, Provenance, RelationKind};
+        let op = || RelationOp {
+            op_seq: 0,
+            from_path: "a/actor".into(),
+            op: RelationOpKind::Asserted(Box::new(Relation::new(
+                EntityRef::pinned("playbook", "a/actor", 1),
+                EntityRef::latest("playbook", "a/target"),
+                RelationKind::Invokes,
+                Provenance::Declared,
+            ))),
+            actor: Some("token:publish".into()),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let root = dir.path().join("off");
+        let mut off =
+            CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(false)).expect("open");
+        assert!(!off.v2_writes_enabled());
+        let err = off.append_relation(op()).expect_err("must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("invalid identifier: v2 write refused: an op envelope `actor`")
+                && msg.contains(V2_WRITES_ENV),
+            "{msg}"
+        );
+        assert_eq!(
+            relation_op_count(&off, "a/actor"),
+            0,
+            "nothing may be written"
+        );
+        // The same op without an actor is a v1 record and is accepted.
+        let mut v1 = op();
+        v1.actor = None;
+        off.append_relation(v1).expect("v1 op");
+        assert_eq!(relation_op_count(&off, "a/actor"), 1);
+
+        let root = dir.path().join("on");
+        {
+            let mut on =
+                CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(true)).expect("open");
+            on.append_relation(op()).expect("gate on accepts an actor");
+        }
+        // Read back after reopen with the gate OFF: reads never depend on the gate.
+        let s = CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(false)).expect("reopen");
+        let ops = s.relations.read_index_after("a/actor", 0).expect("read");
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].actor.as_deref(), Some("token:publish"));
+        assert_eq!(s.relations_from("a/actor").expect("read").len(), 1);
+    }
+
+    /// An explicit override wins over the environment, whatever it holds.
+    #[test]
+    fn the_programmatic_override_is_what_open_resolves() {
+        assert!(StoreConfig::new("/x")
+            .with_v2_writes(true)
+            .resolve_v2_writes());
+        assert!(!StoreConfig::new("/x")
+            .with_v2_writes(false)
+            .resolve_v2_writes());
+        assert_eq!(
+            StoreConfig::new("/x").v2_writes,
+            None,
+            "default defers to the env"
+        );
     }
 }
