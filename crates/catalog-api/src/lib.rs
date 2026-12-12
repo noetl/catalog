@@ -24,9 +24,12 @@
 //! `noetl/server`'s `/api/internal/*` guard exactly: **503** when the token env is unset
 //! (no permissive default for a privileged surface), **403** on a missing, malformed or
 //! mismatched header. Reads are open, because the catalog's content is the platform's own
-//! object inventory rather than tenant data — with one exception: see
-//! [`handlers::by_attribute`], where the *question* is sensitive even though each answer
-//! is a path.
+//! object inventory rather than tenant data. That currently includes
+//! [`handlers::by_attribute`], which has no auth guard even though the *question* it
+//! answers (for example `uses_credential.*`) is sensitive. PR 21 plans a `read-sensitive`
+//! guard on `by_attribute` for `uses_credential.*` queries only, not on every
+//! `by_attribute` call (`design/unified-catalog.md` §6, §7); until then any caller can
+//! run them, and `tests/gap_characterization.rs` pins that.
 
 use std::sync::{Arc, Mutex};
 
