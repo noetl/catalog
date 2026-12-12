@@ -22,9 +22,10 @@ and APIs. That one is not EHDB-bound and is not this repo. See "Two catalogs" be
 * **Generic** — nothing in the store knows what a "playbook" is. An object is
   `(resource_type, path, version)`; attributes and relations reference that identity.
   Adding an object type writes **rows, never schema**, and needs **no code change**.
-* **noetl's own objects** — the scope is the six types noetl itself declares, discovered
-  from `noetl.resource` rather than invented: `playbook`, `credential`, `mcp`, `agent`,
-  `memory`, and `subscription`. See `design/catalog-model.md` §2.10.
+* **noetl's own objects** — the scope is noetl's known types (six discovered + ten v2): the six noetl itself declares,
+  discovered from `noetl.resource` rather than invented (`playbook`, `credential`, `mcp`,
+  `agent`, `memory`, `subscription`; see `design/catalog-model.md` §2.10), plus the ten v2
+  types of `design/unified-catalog.md` §7.
 * **API-only** — `/api/catalog/*` is the entire interface.
 
 ## Two catalogs — and `noetl/catalog` is the internal one
@@ -142,7 +143,7 @@ share the model's types, or to embed a store. Pick the narrowest one:
 
 | crate | what it is | depends on EHDB? |
 | :-- | :-- | :-- |
-| `catalog-model` | the types: `Entity`, `ResourceType`, `Attribute`, `Relation`, noetl's six types | **no** |
+| `catalog-model` | the types: `Entity`, `ResourceType`, `Attribute`, `Relation`, noetl's known types (six discovered + ten v2) | **no** |
 | `catalog-extract` | reads a playbook source for the references and facts it declares | **no** |
 | `catalog-store` | `CatalogStore`: the four EHDB datasets, folds and reverse indexes | yes |
 | `catalog-ingest` | walks a directory or git ref and registers what it finds | yes (via store) |
@@ -233,7 +234,7 @@ value union its stored procedures reveal.
 ## Layout
 
 ```
-crates/catalog-model/    the object/attribute/relation model, and noetl's six types
+crates/catalog-model/    the object/attribute/relation model, and noetl's known types (six discovered + ten v2)
 crates/catalog-store/    the four EHDB datasets, the folds, the three reverse indexes
 crates/catalog-extract/  reads a document for the references and facts it declares
 crates/catalog-ingest/   walks a source (a dir, or a git ref) and registers what it finds

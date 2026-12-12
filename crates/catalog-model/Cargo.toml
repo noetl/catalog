@@ -11,7 +11,9 @@ rust-version.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-semver = { workspace = true }
+# `serde` renders Version/VersionReq as their text form (the `typed` facades and
+# `VersionMeta.semver`); a feature of an existing dependency, not a new crate.
+semver = { workspace = true, features = ["serde"] }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

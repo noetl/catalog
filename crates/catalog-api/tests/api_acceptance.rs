@@ -97,24 +97,25 @@ async fn the_whole_catalog_is_exercisable_over_http() {
         "health must report a measurement"
     );
 
-    // --- declare all six of noetl's internal object types, over the API ---
-    for t in [
-        "playbook",
-        "credential",
-        "mcp",
-        "agent",
-        "memory",
-        "subscription",
-    ] {
+    // --- declare all of noetl's internal object types, over the API ---
+    // Since roadmap PR 5 that is the six discovered types plus the ten v2 types, so
+    // the list comes from the model instead of being spelled out here.
+    for t in catalog_model::noetl_resource_types()
+        .into_iter()
+        .map(|t| t.name)
+    {
         let (st, b) = call(
             &app,
             post_auth("/api/catalog/types", serde_json::json!({ "name": t })),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "declaring {t}: {b}");
-        assert_eq!(b["known_noetl_type"], true, "{t} is one of noetl's six");
+        assert_eq!(
+            b["known_noetl_type"], true,
+            "{t} is one of noetl's known types"
+        );
     }
-    // And a SEVENTH type noetl does not know — no code change, reported not refused.
+    // And a type noetl does not know — no code change, reported not refused.
     let (st, b) = call(
         &app,
         post_auth(
@@ -134,7 +135,13 @@ async fn the_whole_catalog_is_exercisable_over_http() {
     // ⚠ Both numbers reported: known, and declared-here.
     let known: Vec<String> = serde_json::from_value(b["known_noetl_types"].clone()).expect("k");
     let declared: Vec<String> = serde_json::from_value(b["declared_here"].clone()).expect("d");
-    assert_eq!(known.len(), 6, "noetl has six known internal object types");
+    // 16 since roadmap PR 5 (design/unified-catalog.md §7): the six discovered types
+    // plus the ten declared v2 types (`tool`, `wasm_module`, `bundle`, …).
+    assert_eq!(
+        known.len(),
+        16,
+        "noetl has sixteen known internal object types"
+    );
     // ⚠ This used to be `assert_eq!(declared, known)`, which passed VACUOUSLY: the
     // handler looped over the six known names and reported which were present, so
     // `declared` could not contain anything else no matter what was declared. The
@@ -158,7 +165,7 @@ async fn the_whole_catalog_is_exercisable_over_http() {
     assert_eq!(
         declared.len(),
         known.len() + 1,
-        "six known plus the one custom type, and nothing else: {declared:?}"
+        "the known types plus the one custom type, and nothing else: {declared:?}"
     );
 
     // --- register objects: 9 playbooks + 3 credentials + 2 agents ---
