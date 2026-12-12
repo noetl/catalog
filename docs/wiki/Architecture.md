@@ -38,6 +38,8 @@ ResourceType  ──<  Entity  >──  Attribute
 | `Attribute` / `AttributeValue` | typed metadata — `Text` `Integer` `Measure` `Flag` `Timestamp` `Ref` `Json`. `Json` is not queryable |
 | `Relation` | a directed edge with a `RelationKind` and a `Provenance` (`Declared` / `Extracted` / `Observed`). Only `Observed` is evidence of execution |
 
+**v2 relation variants (reader-only).** From the release after v1.2.0 (roadmap PR 6), `catalog-model` can also *read* `RelationKind::DependsOn(DependencySpec)` (payload in `catalog_model::deps`), `RelationKind::Produces` / `Consumes`, `Provenance::Resolved { at, lock }` (not evidence of execution) and an optional `actor` field on the c2 `RelationOp` envelope. `CatalogStore` refuses to **write** any of them unless `CATALOG_V2_WRITES=on` (see [Ingest and API](Ingest-and-API.md)), with `invalid identifier: v2 write refused: …` (HTTP 400). Reads accept them at all times. v1 records are unchanged on the wire. A v1.0.x binary **cannot** read a v2 record, so the flag must not be turned on until every binary sharing the store root is a v2 reader ([design §3.5](../../design/unified-catalog.md)). Retracting an edge is not gated, because a `Retracted` row names the kind as a plain string that v1 can read. The v1 relation routes accept only the six v1 kinds.
+
 An unpinned `EntityRef` stays unpinned; defaulting a version would fabricate a claim the source never made.
 
 ### noetl's known types (six discovered + ten v2)

@@ -11,6 +11,9 @@ Defaults, from [`crates/catalog-api/src/main.rs`](https://github.com/noetl/catal
 | `CATALOG_STORE_ROOT` | `./catalog-store` |
 | `CATALOG_BIND` | `127.0.0.1:8091` |
 | `NOETL_INTERNAL_API_TOKEN` | unset |
+| `CATALOG_V2_WRITES` | unset (off) |
+
+`CATALOG_V2_WRITES` is read once, when the store opens. Only the exact value `on` (surrounding whitespace ignored) enables v2 writes. Any other value, including `ON`, `true` and `1`, leaves them off. While it is off, the store refuses to write the v2 relation records (`depends_on`, `produces`, `consumes`, `Provenance::Resolved`, an op `actor`) but still reads them. Turning it on is a one-way storage step: v1.0.x binaries can't read those records (design/unified-catalog.md §3.5). No release turns it on by default yet.
 
 If the token env is unset or blank, every **write** (and `POST /api/catalog/tick`, `POST /api/catalog/ingest`) returns **503** — a privileged surface gets no permissive default. A missing, malformed, or mismatched `Authorization: Bearer …` header is **403**. Reads are open. The token is named identically to `noetl/server`'s internal guard so a deployment can set one value.
 

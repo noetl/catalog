@@ -43,6 +43,14 @@
 //! in-memory: `meta` and `lifecycle` ride next to the entity in [`Parts`] until
 //! PR 11 adds `Entity.meta` and the lifecycle op, and nothing verifies a
 //! signature or loads trust configuration (PR 18).
+//!
+//! # Dependencies and the v2 relation variants (reader-only)
+//!
+//! [`deps`] holds [`DependencySpec`], [`Constraint`] and [`DepRole`], the payload
+//! of [`RelationKind::DependsOn`] (§2.6). `DependsOn`, `Produces`, `Consumes`,
+//! [`Provenance::Resolved`] and the optional `RelationOp.actor` envelope field are
+//! **deserializable** from this release on (the reader step of §3.5); the store
+//! refuses to write them unless `CATALOG_V2_WRITES=on`.
 
 #![forbid(unsafe_code)]
 
@@ -52,6 +60,7 @@ mod relation;
 mod resource_type;
 
 pub mod constraints;
+pub mod deps;
 pub mod ids;
 pub mod lifecycle;
 pub mod noetl_types;
@@ -61,6 +70,7 @@ pub mod typed;
 
 pub use attribute::{Attribute, AttributeValue};
 pub use constraints::{validate_attribute, ConstraintViolation};
+pub use deps::{Constraint, DepRole, DependencySpec};
 pub use entity::{Entity, EntityRef};
 pub use ids::{
     canonical_digest, parse_ref, CatalogPath, CatalogRef, Digest, DigestAlg, IdError, ParsedRef,
