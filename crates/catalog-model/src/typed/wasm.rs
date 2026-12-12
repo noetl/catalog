@@ -20,13 +20,24 @@ pub const WASM_TARGETS: [&str; 2] = ["wasm32-wasip1", "wasm32-unknown-unknown"];
 
 const MAX_LOCATION_BYTES: usize = 2048;
 
-/// Where a module's bytes live — **a minimal stand-in, to be replaced by
-/// `catalog_model::pointer::Locator` in PR 7.**
+/// Where a module's bytes live — **a minimal stand-in for
+/// [`crate::pointer::Locator`].**
 ///
-/// Deliberately only non-empty, at most 2048 bytes, no whitespace or control
-/// characters. It does **not** parse schemes, normalize, or refuse inline
-/// credentials; all of that is PR 7's `Locator` and its `refuse_inline_credentials`,
-/// and a half-copy here would be a second, weaker opinion.
+/// Checked: non-empty, at most 2048 bytes, no whitespace or control characters,
+/// and [`crate::pointer::refuse_inline_credentials`] (userinfo, signed-URL
+/// markers, credential-bearing keys, PEM markers, JWTs), the same inline-
+/// credential rule every pointer string passes (§6 item 3). It does **not**
+/// parse schemes or normalize; that is [`crate::pointer::Locator`].
+///
+/// [`ModuleLocation::new`] is the only constructor, and serde goes through it
+/// (`try_from = "String"`), so a persisted location carrying a credential no
+/// longer decodes. Errors never echo the value.
+///
+/// Replacing this type by `Locator` is an **open item that needs owner
+/// sign-off** (design/unified-catalog.md §2.7 PR 7 notes): `Locator` refuses
+/// or normalizes values this type accepts (a `noetl://…/plugins/<path>@<rev>`
+/// location uses a kind outside the pointer kinds; a schemeless string has no
+/// scheme), so the switch would change or refuse persisted `WasmModule` content.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ModuleLocation(String);
@@ -42,6 +53,9 @@ impl ModuleLocation {
                 "location",
                 format!("must be 1..={MAX_LOCATION_BYTES} bytes without whitespace or control characters"),
             );
+        }
+        if let Err(e) = crate::pointer::refuse_inline_credentials(&s) {
+            return invalid("location", e.to_string());
         }
         Ok(ModuleLocation(s))
     }

@@ -40,6 +40,14 @@ ResourceType  ──<  Entity  >──  Attribute
 
 **v2 relation variants (reader-only).** From the release after v1.2.0 (roadmap PR 6), `catalog-model` can also *read* `RelationKind::DependsOn(DependencySpec)` (payload in `catalog_model::deps`), `RelationKind::Produces` / `Consumes`, `Provenance::Resolved { at, lock }` (not evidence of execution) and an optional `actor` field on the c2 `RelationOp` envelope. `CatalogStore` refuses to **write** any of them unless `CATALOG_V2_WRITES=on` (see [Ingest and API](Ingest-and-API.md)), with `invalid identifier: v2 write refused: …` (HTTP 400). Reads accept them at all times. v1 records are unchanged on the wire. A v1.0.x binary **cannot** read a v2 record, so the flag must not be turned on until every binary sharing the store root is a v2 reader ([design §3.5](../../design/unified-catalog.md)). Retracting an edge is not gated, because a `Retracted` row names the kind as a plain string that v1 can read. The v1 relation routes accept only the six v1 kinds.
 
+**Pointers and locators (model only).** From roadmap PR 7, `catalog_model::pointer` defines the following, with no store support yet (pointer registration and `sys.at_uri.*` come in PR 15):
+- `DatasetPointer`, the metadata-only content of a `dataset`/`artifact`/`model` entity. It refuses unknown fields and is capped at 64 KiB of canonical JSON (ADR-1). Plain serde deserialization runs the same validation, so it cannot be bypassed.
+- `Locator`, a checked and normalized URI. Its schemes are the server's source schemes minus plaintext `http`, plus `r2`, `iceberg` and `nats`. `r2` and `iceberg` are labelled ASSUMPTION (§9) but not gated.
+- `CredentialRef`: an alias, or a `provider://path#version` `SecretRef`.
+- `refuse_inline_credentials`, which refuses userinfo, signed-URL and credential query keys (including `…token`/`…secret`/`…password` suffixes), PEM markers and JWTs. Vendor token prefixes and bare base64 key bodies are left to the PR 20 publish-time scan. `WasmModule.location` also passes this check; replacing its type with `Locator` is an open item awaiting owner sign-off.
+
+The catalog never dereferences a locator, and its errors never echo the refused input. See [design §2.7](../../design/unified-catalog.md).
+
 An unpinned `EntityRef` stays unpinned; defaulting a version would fabricate a claim the source never made.
 
 ### noetl's known types (six discovered + ten v2)
