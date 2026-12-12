@@ -51,6 +51,14 @@
 //! [`Provenance::Resolved`] and the optional `RelationOp.actor` envelope field are
 //! **deserializable** from this release on (the reader step of §3.5); the store
 //! refuses to write them unless `CATALOG_V2_WRITES=on`.
+//!
+//! # Pointers and locators
+//!
+//! [`pointer`] holds [`DatasetPointer`] and its parts, the checked [`Locator`]
+//! (scheme allowlist, normalization, SSRF-style host rules), [`CredentialRef`] /
+//! [`SecretRef`] and [`refuse_inline_credentials`] (§2.7, ADR-1, §6). Pure: nothing
+//! dereferences a locator or resolves a credential, and nothing is stored yet
+//! (PR 15).
 
 #![forbid(unsafe_code)]
 
@@ -65,6 +73,7 @@ pub mod ids;
 pub mod lifecycle;
 pub mod noetl_types;
 pub mod ops;
+pub mod pointer;
 pub mod repository;
 pub mod typed;
 
@@ -78,6 +87,10 @@ pub use ids::{
 };
 pub use lifecycle::{Lifecycle, LifecycleError, VersionMeta};
 pub use noetl_types::{is_known_noetl_type, noetl_resource_types, noetl_type_description};
+pub use pointer::{
+    refuse_inline_credentials, CredentialRef, DatasetPointer, Freshness, InlineCredential, Locator,
+    LocatorScheme, PointerScope, SchemaFingerprint, SchemaFormat, SecretRef,
+};
 pub use relation::{
     Cardinality, ForeignKey, Provenance, ReferentialAction, Relation, RelationKind,
 };
