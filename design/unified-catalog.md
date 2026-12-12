@@ -4,7 +4,7 @@
 | :-- | :-- |
 | **Status** | Accepted design |
 | **Date** | 2026-12-11 |
-| **Applies to** | noetl/catalog `main` at `f355b12` / release v1.0.1 |
+| **Applies to** | noetl/catalog `main` at `f355b12` (crate code identical to release v1.0.1 at `756f3c6`) |
 | **Decisions** | §8, ADR-1 to ADR-5, all Accepted (2026-12-11) |
 | **Builds on** | [`catalog-model.md`](catalog-model.md) (the design spec; this document extends it and does not replace it) |
 
