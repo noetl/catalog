@@ -80,7 +80,7 @@ pub struct Ingested {
     pub skipped: Vec<(PathBuf, SkipReason)>,
     /// Registered count per `kind`, so a run says *what* it catalogued.
     pub by_kind: BTreeMap<String, usize>,
-    /// Types this run catalogued that are **not** among noetl's six known internal
+    /// Types this run catalogued that are **not** among noetl's known types (six discovered + ten v2) — internal
     /// object types.
     ///
     /// ⚠ This is what replaced the allowlist. Accepting every kind is required for a
@@ -112,7 +112,7 @@ impl Ingested {
         );
         if !self.new_types.is_empty() {
             out.push_str(&format!(
-                " ⚠ types not among noetl's six known: {:?}",
+                " ⚠ types not among noetl's known types (six discovered + ten v2): {:?}",
                 self.new_types
             ));
         }

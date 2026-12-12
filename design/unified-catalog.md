@@ -155,6 +155,8 @@ pub enum Lifecycle { Draft, Published, Deprecated { replacement: Option<CatalogR
 - `Yanked` is **terminal**: no lifecycle transition leaves it, and no op undoes it. A yanked version that must come back is republished as a new revision.
 - `Archived` remains the legacy soft-delete. It is **not** a `Lifecycle` state and is never shown as `Yanked`: v2 views display it as a distinct `archived: true` flag (with `archived_at`) next to the revision's lifecycle. Unlike a yanked revision, an archived revision is not resolvable by any selector (§2.2). The legacy `Restored` op applies **only** to legacy archives (a v1 `Archived` record); it never reverses a `Lifecycle{Yanked}` op, and the store refuses `Restored` on a revision whose latest lifecycle op is `Yanked`.
 
+**PR 5 implementation note.** Until PR 11, `VersionMeta` and `Lifecycle` are not inside `Entity`: `typed::Parts` carries them next to the entity (`Parts { entity, attributes, relations, meta, lifecycle }`) and nothing persists them. Self-transitions (including `Deprecated → Deprecated` with a new replacement) are refused; `VersionMeta` refuses unknown fields, accepts any lowercase `type/subtype` media type without parameters (each facade pins its own `application/vnd.noetl.*` type) and accepts only the four `source` forms above.
+
 ### 2.4 Playbooks and their execution contract
 
 ```rust
@@ -223,6 +225,8 @@ pub struct McpServer { pub url_ref: CredentialedUrl, pub tools: Vec<McpToolDecl>
 - `ToolDef` rows for builtins are seeded from the server's `GET /api/dsl/tools` into the reserved `system` namespace (`system/tools/<kind>`) and are read-only mirrors. A namespace may publish its own non-builtin tool definitions under `<ns>/tools/<kind>`, but never one whose `kind` shadows a `system` builtin.
 - Bundle `plugin://name@req` resolves only among `bundle` entities. Worker `plugin:{path,version}` resolves only among `wasm_module` entities.
 - A `wasm_module` version without a `canonical_digest` of its bytes can't be published.
+
+**PR 5 implementation notes.** Facades other than `PlaybookVersion` also carry `path` and `revision` (and, except keys and trust policies, optional `meta`/`lifecycle`); a `PlaybookVersion` also carries its YAML `body`, which is the entity content. Other facades' content is their canonical JSON without those identity fields. `WasmModule.meta` is required, which enforces the canonical-digest invariant. `WasmModule.location` is a minimal `ModuleLocation(String)` stand-in until PR 7's `Locator`. The builtin tool-kind set is a parameter of `ToolDef::check_not_shadowing`, never a list in the model. `to_parts` returns `Result<Parts, ModelError>` (not `Parts` as in §1): it validates the facade first. A JSON facade's `from_parts` also requires the content to be exactly what `to_parts` would write (`non-canonical encoding` otherwise), so the round-trip holds byte for byte. `ToolDef` content uses the media type `application/vnd.noetl.tool+json`, which §2.3 does not list. `PlaybookVersion.labels` is derived from the body's `metadata.labels` (values stringified) and must match it; the `labels.*` attributes stay owned by `catalog-extract`, with typed values, so the facade neither emits nor reads them. A playbook body's `kind` must be `Playbook` (case-insensitive).
 
 ### 2.6 Dependencies, resolution and locks
 
@@ -313,6 +317,8 @@ pub enum TrustMode { Open, Trusted(Vec<PublisherId>), DenyAll }
 - The catalog stores only public keys.
 - A signed bundle version is published only if its signature verifies and the namespace's `TrustPolicy` admits the publisher.
 - **Where trust comes from, by phase.** PR 5 adds `PublisherKey` and `TrustPolicy` as in-memory typed facades only (no verification, no loading, no persistence). PR 18 adds signature verification and enforces the policy at `bundle:` ingest, loading keys and per-namespace policies from a static config file (`CATALOG_TRUST_CONFIG`). A missing or unreadable file means `DenyAll`. PR 20 adds persisted administration (`publisher_key` entities, a per-namespace `trust_policy` record, and the `/keys` and `/trust` admin endpoints). From then on the persisted state is authoritative, and the config file only seeds it once into an empty store. Signature enforcement therefore never runs without a trust source.
+
+**PR 5 path conventions** (PR 20 may finalize them): `publisher_key` at `<ns>/keys/<publisher id>`, `trust_policy` at `<ns>/trust/policy`. `public_key_b64` is kept as a syntax-checked opaque string; catalog-model has no base64 decoder, so `PublisherId::from_public_key(&[u8])` is the derivation and PR 18 checks it against the decoded key.
 
 ### 2.9 Entity diagram
 

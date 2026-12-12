@@ -112,7 +112,7 @@ fn yes() -> bool {
 pub struct Declared {
     pub name: String,
     pub op_seq: u64,
-    /// Whether this is one of noetl's six known internal object types.
+    /// Whether this is one of noetl's known types (six discovered + ten v2).
     ///
     /// ⚠ Reported, never enforced. A catalog that admits only a known list is not a
     /// generic catalog — this field exists so an operator sees a typo, not so the API
@@ -790,7 +790,7 @@ pub struct IngestResult {
     pub attributes: usize,
     pub skipped: Vec<SkipView>,
     pub by_kind: BTreeMap<String, usize>,
-    /// Types this run catalogued that are not among noetl's six known ones. Reported,
+    /// Types this run catalogued that are not among noetl's known types (six discovered + ten v2). Reported,
     /// never refused — a typo must be visible, not rejected.
     pub new_types: Vec<String>,
     /// Whether `scanned == registered + skipped`. A walk that drops files otherwise

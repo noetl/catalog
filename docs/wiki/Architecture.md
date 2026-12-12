@@ -4,7 +4,7 @@ As of [v1.0.1](https://github.com/noetl/catalog/releases/tag/v1.0.1) (code layou
 
 | crate | what it is | depends on EHDB? |
 | :-- | :-- | :-- |
-| `catalog-model` | types (`Entity`, `ResourceType`, `Attribute`, `Relation`), noetl's six types, `CatalogRepository` + `CatalogError` | **no** — CI runs `cargo tree -p catalog-model -e normal` and fails if an `ehdb*` crate appears |
+| `catalog-model` | types (`Entity`, `ResourceType`, `Attribute`, `Relation`), noetl's known types (six discovered + ten v2), `CatalogRepository` + `CatalogError` | **no** — CI runs `cargo tree -p catalog-model -e normal` and fails if an `ehdb*` crate appears |
 | `catalog-extract` | reads a playbook or subscription source for the references and facts it declares | **no** |
 | `catalog-store` | `CatalogStore`: four EHDB datasets, folds, reverse indexes | yes (`ehdb-l0` + `ehdb-core` at tag `v0.15.1`) |
 | `catalog-ingest` | walks a directory or git ref and registers what it finds (lib + `catalog` CLI) | yes (via store) |
@@ -40,7 +40,7 @@ ResourceType  ──<  Entity  >──  Attribute
 
 An unpinned `EntityRef` stays unpinned; defaulting a version would fabricate a claim the source never made.
 
-### noetl's six types
+### noetl's known types (six discovered + ten v2)
 
 Discovered from `noetl.resource`, plus `subscription` (first-class in the server, **not** seeded in `noetl.resource`):
 
@@ -52,6 +52,8 @@ Discovered from `noetl.resource`, plus `subscription` (first-class in the server
 | `agent` | true | true |
 | `memory` | false | true |
 | `subscription` | true | true |
+
+The ten v2 types (`tool`, `dataset`, `model`, `schema`, `lock`, `artifact`, `bundle`, `wasm_module`, `publisher_key`, `trust_policy`; `design/unified-catalog.md` §7) are seeded `executable: false`, `catalogued: true`.
 
 This list is a convenience seed, **not a gate**. Ingest reports a type it has never seen; it does not refuse it. A resource type is not a tool kind: `agent` and `mcp` are valid resource types and rejected tool kinds.
 

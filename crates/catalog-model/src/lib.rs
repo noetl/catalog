@@ -33,6 +33,16 @@
 //! is persisted yet.
 //!
 //! [unified]: https://github.com/noetl/catalog/blob/main/design/unified-catalog.md
+//!
+//! # Lifecycle, version metadata and typed facades
+//!
+//! [`lifecycle`] holds [`Lifecycle`] (its transition rules) and [`VersionMeta`]
+//! (§2.3). [`typed`] holds the typed facades — [`PlaybookVersion`], [`ToolDef`],
+//! [`WasmModule`], [`Bundle`], [`PublisherKey`], [`TrustPolicy`] — each convertible
+//! to and from the generic [`Parts`] (§2.1, §2.4, §2.5, §2.8). Both are pure and
+//! in-memory: `meta` and `lifecycle` ride next to the entity in [`Parts`] until
+//! PR 11 adds `Entity.meta` and the lifecycle op, and nothing verifies a
+//! signature or loads trust configuration (PR 18).
 
 #![forbid(unsafe_code)]
 
@@ -43,9 +53,11 @@ mod resource_type;
 
 pub mod constraints;
 pub mod ids;
+pub mod lifecycle;
 pub mod noetl_types;
 pub mod ops;
 pub mod repository;
+pub mod typed;
 
 pub use attribute::{Attribute, AttributeValue};
 pub use constraints::{validate_attribute, ConstraintViolation};
@@ -54,6 +66,7 @@ pub use ids::{
     canonical_digest, parse_ref, CatalogPath, CatalogRef, Digest, DigestAlg, IdError, ParsedRef,
     Revision, SourceRef, VersionSelector,
 };
+pub use lifecycle::{Lifecycle, LifecycleError, VersionMeta};
 pub use noetl_types::{is_known_noetl_type, noetl_resource_types, noetl_type_description};
 pub use relation::{
     Cardinality, ForeignKey, Provenance, ReferentialAction, Relation, RelationKind,
@@ -62,6 +75,10 @@ pub use repository::{
     CatalogError, CatalogRepository, CatalogResult, PartCounts, Registered, Ticked,
 };
 pub use resource_type::ResourceType;
+pub use typed::{
+    Bundle, ModelError, Parts, PlaybookVersion, PublisherId, PublisherKey, ToolDef, TrustPolicy,
+    WasmModule,
+};
 
 /// The crate's own version, surfaced so a running binary can report which
 /// catalog model it was built against.
