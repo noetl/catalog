@@ -9,11 +9,13 @@ name: "Semantic Release ⚙️"
 #      a release it pushes the tag `v<version>` and creates a GitHub Release whose body is
 #      the generated release notes. It NEVER commits or pushes to `main` (no CHANGELOG.md,
 #      no version bump commit); see the warning on the semantic-release step below.
-#   2. If a release was published, it dispatches release.yml (release-catalog) on that tag
-#      to build and publish the image.
+#   2. If a release was published, it builds and dispatches NOTHING. It prints a notice and
+#      a run-summary block saying that no image was built and giving the exact
+#      scripts/local-build.sh commands. Release images are built natively on the policy
+#      hosts (ADR-4; docs/wiki/Releasing.md), so a release has NO image until then.
 #
 # ⚠ `chore:` and `docs:` release NOTHING, silently. A change that must reach a cluster
-# needs `fix:` or `feat:`.
+# needs `fix:` or `feat:`, and then an image built on the policy hosts.
 
 on:
   push:
@@ -22,7 +24,6 @@ on:
 
 permissions:
   contents: write       # push the v* tag and create the GitHub Release
-  actions: write        # dispatch release.yml
   issues: write         # @semantic-release/github success comments on resolved issues
   pull-requests: write  # @semantic-release/github success comments on released PRs
 
@@ -74,32 +75,46 @@ jobs:
             echo "If this change needs to reach a cluster, it needs a fix:/feat: subject."
           fi
 
-      # ⚠⚠ A tag created with GITHUB_TOKEN does NOT trigger workflows — GitHub blocks that
-      # to prevent recursion. release.yml (`release-catalog`) is declared
-      # `on: push: tags: ['v*']` and would therefore NEVER fire for the tag semantic-release
-      # just pushed: the version gets tagged, the GitHub Release is created, every run is
-      # green, and NO IMAGE IS BUILT. `workflow_dispatch` via GITHUB_TOKEN is the documented
-      # exception, so dispatch it explicitly.
+      # ⚠⚠ NO IMAGE IS BUILT ON GITHUB (ADR-4, build-placement policy of 2026-11-27).
       #
-      # `--ref v<version>`: release.yml checks out `github.ref`, so dispatching on the tag
-      # builds exactly the commit that was tagged, not whatever `main` has moved to since.
-      - name: Trigger release-catalog
+      # This workflow used to dispatch release.yml to build amd64 + arm64 images on GitHub
+      # runners. That file is gone: release images are built natively on the policy hosts
+      # (amd64 on the AMD box, arm64 on the Mac Studio or Spark) with
+      # scripts/local-build.sh. So a published release has NO image until someone runs it,
+      # and a green run here must not be read as "the image exists". This step says so
+      # loudly, in the log and in the run summary, with the exact commands.
+      #
+      # The version comes from semantic-release, never from Cargo.toml: the bot does not
+      # push a bump, so Cargo.toml is a stale floor here. It is passed through env and
+      # never interpolated into the script body.
+      - name: Tell the owner to build the image on the policy hosts
         if: ${{ steps.semantic.outputs.new_release_published == 'true' }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.semantic.outputs.new_release_version }}
         shell: bash
         run: |
           set -euo pipefail
-          # The version comes from semantic-release, never from Cargo.toml: the bot does
-          # not push a bump, so Cargo.toml is a stale floor here and reading it would
-          # dispatch a release for the PREVIOUS version — and look entirely successful.
           if [ -z "${VERSION:-}" ]; then
             echo "no new_release_version from semantic-release; refusing to guess" >&2
             exit 1
           fi
-          gh workflow run release.yml \
-            --repo "$GITHUB_REPOSITORY" \
-            --ref "v${VERSION}" \
-            -f version="$VERSION"
-          echo "dispatched release-catalog for v${VERSION}"
+          echo "::notice title=No image built::Release v${VERSION} tagged. NO image was built on GitHub. Build on policy hosts: ./scripts/local-build.sh plan --version ${VERSION}"
+          {
+            echo "## Release v${VERSION} tagged"
+            echo
+            echo "**NO image was built on GitHub.** \`ghcr.io/noetl/catalog:${VERSION}\` does not exist until it is built on the policy hosts (docs/wiki/Releasing.md)."
+            echo
+            echo "Build on policy hosts: ./scripts/local-build.sh ..."
+            echo
+            echo '```sh'
+            echo "# 0. every host, in your own clone: git fetch --tags origin"
+            echo "#    and be logged in to ghcr.io (podman login ghcr.io / docker login ghcr.io)"
+            echo "# 1. amd64 on the AMD box (MS-A2): ssh kadyapam@10.50.0.89"
+            echo "./scripts/local-build.sh build --version ${VERSION} --arch amd64 --push"
+            echo "# 2. arm64 on the Mac Studio, or on Spark: ssh kadyapam@10.50.0.181"
+            echo "./scripts/local-build.sh build --version ${VERSION} --arch arm64 --push"
+            echo "#    (on the Mac Studio the script runs the build through cargo-queue automatically)"
+            echo "# 3. multi-arch manifest (after 1 and 2)"
+            echo "./scripts/local-build.sh manifest --version ${VERSION}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
