@@ -11,8 +11,8 @@ A generalized, event-sourced catalog of **NoETL's own internal resources** — p
 | **Unified catalog** | [`design/unified-catalog.md`](https://github.com/noetl/catalog/blob/main/design/unified-catalog.md) — accepted design, roadmap and ADRs (2026-12-11) |
 | **Storage** | `ehdb-l0` + `ehdb-core`, git tag [`v0.15.1`](https://github.com/noetl/ehdb/releases/tag/v0.15.1). Same pin as `noetl/server` and `noetl/worker`. Nothing else. |
 | **Toolchain** | 1.99.0, pinned in `rust-toolchain.toml` (`workspace.package.rust-version` is the same) |
-| **Image** | `ghcr.io/noetl/catalog` — multi-arch manifest (`linux/amd64` + `linux/arm64`) |
-| **CI** | required check `rust` (fmt, source hygiene, catalog-model has no EHDB deps, tests, `clippy -D warnings`) plus a non-pushing image smoke build |
+| **Image** | `ghcr.io/noetl/catalog` — multi-arch manifest (`linux/amd64` + `linux/arm64`), built natively on the policy hosts with `scripts/local-build.sh`, not on GitHub (see [[Releasing]]) |
+| **CI** | required check `rust` (fmt, source hygiene, catalog-model has no EHDB deps, tests, `clippy -D warnings`) plus a lightweight `smoke` job (native `catalog-server` + `ci/smoke.sh`, no Docker) |
 | **Tracking** | [noetl/ai-meta#427](https://github.com/noetl/ai-meta/issues/427) · [Umbrella page](https://github.com/noetl/ai-meta/wiki/Umbrella-Catalog-Model) |
 
 These pages are current as of **v1.0.1**. Older drafts on the `docs/wiki-home-seed` and `docs/stage-wiki-current` branches (not in this directory) still say things that are no longer true — notably an EHDB pin of `v0.4.5`, a layout of only `catalog-model`, and "P2 not yet written". Prefer these pages and the tree at the latest `v*` tag.
