@@ -1,8 +1,20 @@
-//! Dependency declarations: the payload of [`RelationKind::DependsOn`].
+//! Dependencies: the payload of [`RelationKind::DependsOn`], the pure resolver
+//! and the [`Lock`].
 //!
-//! [`design/unified-catalog.md`][unified] §2.6. This module holds **only the data
-//! types** a `DependsOn` edge carries. The resolver, the cycle check and `Lock` are
-//! PR 8; pointers and locators are PR 7.
+//! [`design/unified-catalog.md`][unified] §2.2, §2.6.
+//!
+//! * This file: [`DependencySpec`], [`Constraint`], [`DepRole`] — what a
+//!   `DependsOn` edge carries (PR 6).
+//! * [`lock`]: [`Lock`], [`Pinned`], [`LockEntry`], [`UnresolvedDep`],
+//!   [`UnresolvedReason`] — the canonical, content-addressed lock document, its
+//!   invariants and [`lock_path`] (PR 8).
+//! * [`resolve`](mod@resolve): [`resolve()`] / [`Resolver`] over a [`CandidateSource`] — §2.2
+//!   selection, the `DependsOn` closure, the cycle check, `Invokes` cycle
+//!   reporting, and the diamond/conflict rule (PR 8; the ASSUMPTIONs are in its
+//!   docs and in §2.6's PR 8 note).
+//!
+//! Everything here is pure and in-memory. Nothing records a lock or writes a
+//! `Provenance::Resolved` edge: that is the store's job (PR 14).
 //!
 //! ⚠⚠ **These are persisted** (inside a c2 `Asserted` record) once v2 writes are on.
 //! Their serde form is a stored record format: field names, tag spellings and the
@@ -18,8 +30,24 @@
 //!                 | "bundle" | "dataset" | "credential" | "tool_kind"
 //! ```
 //!
+//! The lock's own wire form is in the [`lock`] module docs.
+//!
 //! [`RelationKind::DependsOn`]: crate::RelationKind::DependsOn
 //! [unified]: https://github.com/noetl/catalog/blob/main/design/unified-catalog.md
+
+pub mod lock;
+pub mod resolve;
+
+pub use lock::{
+    check_lock_size, is_valid_resource_type, lock_path, Lock, LockEntry, Pinned, UnresolvedDep,
+    UnresolvedReason, LOCKS_SEGMENT, LOCK_FORMAT, MAX_LOCK_CONTENT_BYTES, MAX_LOCK_ENTRIES,
+    MAX_LOCK_UNRESOLVABLE, MAX_RESOURCE_TYPE_BYTES,
+};
+pub use resolve::{
+    resolve, select_constraint, select_version, Candidate, CandidateSet, CandidateSource,
+    DeclaredDep, DepTarget, Resolution, ResolveError, ResolveLimits, Resolver, SelectError,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES,
+};
 
 use crate::Digest;
 use serde::{Deserialize, Serialize};
@@ -54,7 +82,7 @@ pub struct DependencySpec {
 /// as `{"revision":3}`, and this payload records what the source said without the
 /// validation a resolver applies (`Revision(0)` is representable here and simply
 /// never matches). `Tag` is likewise stored as written; tag-name rules are applied
-/// at tag creation and by the resolver (PR 8), not by the reader.
+/// at tag creation and by the resolver ([`resolve()`]), not by the reader.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Constraint {

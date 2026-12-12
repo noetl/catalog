@@ -52,6 +52,17 @@
 //! **deserializable** from this release on (the reader step of §3.5); the store
 //! refuses to write them unless `CATALOG_V2_WRITES=on`.
 //!
+//! # Resolution and locks
+//!
+//! [`deps::resolve()`] / [`Resolver`] resolve a root [`CatalogRef`] and its
+//! `DependsOn` closure over a [`CandidateSource`] (e.g. [`CandidateSet`]) by the
+//! fixed selection rules of §2.2, refuse `DependsOn` cycles with the cycle path,
+//! report `Invokes` cycles, and produce a [`Lock`]: canonical JSON whose sha256 is
+//! its digest, entries in canonical topological order with the root last, and
+//! templated / optional-missing / remote-peer dependencies listed in
+//! `unresolvable` (§2.6). [`LockVersion`] is its typed facade. Pure and
+//! deterministic: nothing records a lock or writes a `Resolved` edge (PR 14).
+//!
 //! # Pointers and locators
 //!
 //! [`pointer`] holds [`DatasetPointer`] and its parts, the checked [`Locator`]
@@ -79,7 +90,11 @@ pub mod typed;
 
 pub use attribute::{Attribute, AttributeValue};
 pub use constraints::{validate_attribute, ConstraintViolation};
-pub use deps::{Constraint, DepRole, DependencySpec};
+pub use deps::{
+    lock_path, Candidate, CandidateSet, CandidateSource, Constraint, DeclaredDep, DepRole,
+    DepTarget, DependencySpec, Lock, LockEntry, Pinned, Resolution, ResolveError, ResolveLimits,
+    Resolver, SelectError, UnresolvedDep, UnresolvedReason,
+};
 pub use entity::{Entity, EntityRef};
 pub use ids::{
     canonical_digest, parse_ref, CatalogPath, CatalogRef, Digest, DigestAlg, IdError, ParsedRef,
@@ -99,8 +114,8 @@ pub use repository::{
 };
 pub use resource_type::ResourceType;
 pub use typed::{
-    Bundle, ModelError, Parts, PlaybookVersion, PublisherId, PublisherKey, ToolDef, TrustPolicy,
-    WasmModule,
+    Bundle, LockVersion, ModelError, Parts, PlaybookVersion, PublisherId, PublisherKey, ToolDef,
+    TrustPolicy, WasmModule,
 };
 
 /// The crate's own version, surfaced so a running binary can report which
