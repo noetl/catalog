@@ -49,11 +49,33 @@ pub enum EntityOpKind {
     /// ⚠⚠ Many paths share one type key — at the catalog's expected size, ~1,600
     /// under `playbook` alone. Same `.last()` hazard as the c3 reverse index, where
     /// it measured 1 of 49.
+    ///
+    /// # The same shape carries the v2 revision indices (PR 12)
+    ///
+    /// This is the c1 **synthetic index row**: "under the synthetic key `index`, the
+    /// answer is `path`" — the type listing is its first use. PR 12's `publish` /
+    /// `import` write the `\u{1}digest/<sha256hex>` and `\u{1}semver/<path>\u{1f}<semver>`
+    /// rows of design §3.1 in this same shape (no new persisted variant, §2.1),
+    /// distinguished by the key prefix, which the backend owns
+    /// (`catalog_store::datasets`):
+    ///
+    /// * a **type** row carries `EntityOp.version == 0` (it is about the path, not a
+    ///   version) and `live: false` is its archive tombstone;
+    /// * a **digest/semver** row carries the **revision** in `EntityOp.version`, so it
+    ///   is keyed `(path, revision)` exactly as §3.1 says; it is always `live: true`,
+    ///   is append-only (never tombstoned or rewritten), and always carries the
+    ///   envelope `actor` (§2.1), so a v1.0.x binary cannot read it.
+    ///
+    /// Every row of this shape is indexed by its own `index` key, so none of them
+    /// ever reaches a fold keyed by a resource path (`versions`, `latest`,
+    /// `revisions`, the PR 9 / PR 10 checks), and the type listing reads only
+    /// `\u{1}type/` keys.
     TypeIndex {
         index: String,
         path: String,
         /// `false` is a tombstone, written on archive so an archived resource leaves
-        /// the listing. Without it the listing would only grow.
+        /// the listing. Without it the listing would only grow. (Revision-index rows
+        /// are always `true`.)
         live: bool,
     },
     /// **v2: a lifecycle transition of one revision** (`catalog.version.lifecycle_changed`,

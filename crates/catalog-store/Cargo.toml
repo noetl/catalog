@@ -14,6 +14,8 @@ ehdb-l0 = { workspace = true }
 ehdb-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The `VersionMeta.semver` type (already in the graph via catalog-model).
+semver = { workspace = true }
 prometheus = { workspace = true }
 thiserror = { workspace = true }
 

@@ -51,7 +51,8 @@
 //! v2 view of one revision: folded lifecycle (no lifecycle op upcasts to
 //! `Published`), a distinct `archived` flag, and the canonical digest with its
 //! [`DigestStatus`]. [`Parts`] still carries `meta` and `lifecycle` next to the
-//! entity: moving `meta` into the entity on publish is PR 12.
+//! entity; the store's PR 12 `publish()` / `import()` ([`PublishRequest`],
+//! [`Published`]) is what writes a `meta` into the entity.
 //!
 //! # Dependencies and the v2 relation variants (reader-only)
 //!
@@ -94,6 +95,7 @@ pub mod lifecycle;
 pub mod noetl_types;
 pub mod ops;
 pub mod pointer;
+pub mod publish;
 pub mod repository;
 pub mod revision;
 pub mod typed;
@@ -116,6 +118,7 @@ pub use pointer::{
     refuse_inline_credentials, CredentialRef, DatasetPointer, Freshness, InlineCredential, Locator,
     LocatorScheme, PointerScope, SchemaFingerprint, SchemaFormat, SecretRef,
 };
+pub use publish::{PublishRequest, Published};
 pub use relation::{
     Cardinality, ForeignKey, Provenance, ReferentialAction, Relation, RelationKind,
 };

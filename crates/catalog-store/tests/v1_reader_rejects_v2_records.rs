@@ -651,3 +651,53 @@ fn a_v1_reader_rejects_every_v2_c1_and_c3_record() {
         println!("v1.0.1 rejects {what}: {err}");
     }
 }
+
+/// (5) PR 12: the rows a publish/import writes. The forward `Registered` row (meta +
+/// envelope actor), its type-index row (version 0) and the `\u{1}digest` /
+/// `\u{1}semver` index rows (the c1 synthetic-index shape keyed `(path, revision)`,
+/// envelope actor) are all v2 and all rejected by the frozen v1.0.1 shapes. Built
+/// with the production row builder ([`CatalogStore::publish_rows`]), so the rows are
+/// exactly what `publish` appends.
+#[test]
+fn a_v1_reader_rejects_every_row_a_publish_writes() {
+    use catalog_store::datasets::{digest_key, semver_key, type_key};
+    use catalog_store::CatalogStore;
+    let digest = catalog_model::canonical_digest("k: v\n").unwrap();
+    let mut published = v1_entity(Some("k: v\n"), None);
+    let mut meta = VersionMeta::new(digest.clone(), MEDIA_TYPE_PLAYBOOK);
+    meta.semver = Some(semver::Version::new(1, 0, 0));
+    published.meta = Some(meta);
+    let rows = CatalogStore::publish_rows(published, "token:publish");
+    let names = [
+        "publish forward row",
+        "publish type-index row",
+        "digest index row",
+        "semver index row",
+    ];
+    assert_eq!(rows.len(), names.len());
+    // The shapes this test relies on, as production writes them.
+    let index_of = |o: &EntityOp| match &o.op {
+        EntityOpKind::TypeIndex { index, .. } => index.clone(),
+        other => panic!("not an index row: {other:?}"),
+    };
+    assert_eq!(index_of(&rows[1]), type_key("playbook"));
+    assert_eq!(rows[1].version, 0, "a type row is about the path");
+    assert_eq!(index_of(&rows[2]), digest_key(&digest));
+    assert_eq!(
+        index_of(&rows[3]),
+        semver_key("a/parent", &semver::Version::new(1, 0, 0))
+    );
+    for o in &rows {
+        assert_eq!(o.actor.as_deref(), Some("token:publish"));
+    }
+    let cases = names.into_iter().zip(rows);
+    for (what, op) in cases {
+        assert!(op.is_v2(), "{what} must classify as v2");
+        let bytes = serde_json::to_string(&op).unwrap();
+        let back: EntityOp = serde_json::from_str(&bytes).expect("current reader");
+        assert_eq!(back, op, "{what} must round-trip under the current reader");
+        let err = serde_json::from_str::<v1::EntityOp>(&bytes)
+            .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+        println!("v1.0.1 rejects {what}: {err}");
+    }
+}

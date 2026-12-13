@@ -2,14 +2,17 @@
 
 use crate::datasets::{
     assert_forward_path_is_not_a_reverse_key, assert_forward_path_is_not_a_synthetic_key,
-    assert_relation_endpoints_are_not_reverse_keys, AttributeDataset, AttributeOp, AttributeOpKind,
+    assert_relation_endpoints_are_not_reverse_keys, digest_key, is_revision_index_key,
+    revision_index_op, semver_identity, semver_key, AttributeDataset, AttributeOp, AttributeOpKind,
     EntityDataset, EntityOp, EntityOpKind, RelationDataset, RelationOp, RelationOpKind,
     TypeDataset, TypeOp,
 };
 use crate::fold_latest_by;
+use catalog_model::revision::digest_of;
 use catalog_model::{
-    Attribute, CatalogError, CatalogRepository, Entity, EntityRef, Lifecycle, Relation,
-    ResourceType, RevisionView,
+    canonical_digest, Attribute, CatalogError, CatalogPath, CatalogRef, CatalogRepository, Digest,
+    Entity, EntityRef, Lifecycle, PublishRequest, Published, Relation, ResourceType, RevisionView,
+    VersionSelector,
 };
 use ehdb_l0::{Dataset, FlushPolicy, L0Config, L0Engine, LocalFsSubstrate};
 
@@ -59,6 +62,20 @@ pub const MAX_ACTOR_BYTES: usize = 256;
 
 /// The longest lifecycle-op `reason` accepted, in bytes.
 pub const MAX_LIFECYCLE_REASON_BYTES: usize = 1024;
+
+/// The envelope `actor` of every row the `tick()` **repair pass** appends (PR 12).
+///
+/// A repaired row is written by the store itself, not by a caller, so it is never
+/// attributed to the publisher of the forward row it was derived from: the audit log
+/// shows honestly that the row was re-derived later. The `system:` prefix matches
+/// the design's other store-originated actor (`system:ttl-reaper`, §3.2).
+pub const REPAIR_ACTOR: &str = "system:repair";
+
+/// Records per `read_partition_after_limited` batch in the `tick()` repair scan:
+/// bounds the scan's peak memory (EHDB warns an unbounded partition read is an OOM
+/// hazard, noetl/ai-meta#298). Tiny in unit tests, so every repair test drains
+/// several batches per shard.
+const REPAIR_SCAN_BATCH: usize = if cfg!(test) { 3 } else { 1024 };
 
 /// Whether a value of [`V2_WRITES_ENV`] enables v2 writes. `None` is "unset".
 ///
@@ -165,6 +182,11 @@ pub struct CatalogStore {
     shard_count: u32,
     /// Resolved once at open; see [`V2_WRITES_ENV`].
     v2_writes: bool,
+    /// The c1 `op_seq` through which the `tick()` repair pass has verified every
+    /// v2 forward row's index rows (PR 12). In memory only: `0` at open, so the
+    /// first tick after every open scans the whole c1 log once, and later ticks scan
+    /// only what was appended since. See [`CatalogStore::tick`].
+    repair_watermark: u64,
 }
 
 type Result<T> = std::result::Result<T, CatalogError>;
@@ -197,6 +219,92 @@ fn v2_write_refused(what: &str) -> CatalogError {
     ))
 }
 
+/// Whether `op` is a v2 revision-index row (`\u{1}digest/…` or `\u{1}semver/…`).
+fn is_revision_index_row(op: &EntityOp) -> bool {
+    match &op.op {
+        EntityOpKind::TypeIndex { index, .. } => is_revision_index_key(index),
+        EntityOpKind::Registered(_)
+        | EntityOpKind::Archived { .. }
+        | EntityOpKind::Restored
+        | EntityOpKind::Lifecycle { .. } => false,
+    }
+}
+
+/// The audit-actor rules shared by every v2 write (`transition_lifecycle`,
+/// `publish`, `import`): trimmed, non-empty, at most [`MAX_ACTOR_BYTES`], no control
+/// characters. Returns the trimmed actor, which is what gets stored. `what` names
+/// the operation in the message ("a lifecycle op", "a publish", …).
+fn validate_actor(actor: &str, what: &str) -> Result<String> {
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return Err(CatalogError::InvalidIdentifier(format!(
+            "{what} needs a non-empty actor"
+        )));
+    }
+    if actor.len() > MAX_ACTOR_BYTES || actor.chars().any(char::is_control) {
+        return Err(CatalogError::InvalidIdentifier(format!(
+            "{what} actor must be at most {MAX_ACTOR_BYTES} bytes without control characters"
+        )));
+    }
+    Ok(actor.to_string())
+}
+
+/// A semver label must be selectable: the exact reference `<path>@<semver>` must
+/// parse back ([`CatalogRef::parse`], including its [`catalog_model::ids::MAX_REF_BYTES`]
+/// limit) as `path` with a [`VersionSelector::Semver`] equal to the label (build
+/// metadata included). Otherwise a published label could never be resolved by
+/// `path@semver`. Returns the reason on refusal.
+fn check_semver_reference(path: &str, v: &semver::Version) -> std::result::Result<(), String> {
+    let reference = format!("{path}@{v}");
+    let parsed = CatalogRef::parse(&reference).map_err(|e| {
+        format!("semver {v} of {path:?} is not selectable as a catalog reference: {e}")
+    })?;
+    let same_path = parsed.path.as_ref().map(|p| p.as_str()) == Some(path);
+    let same_label = matches!(&parsed.selector, VersionSelector::Semver(s) if s == v);
+    if !same_path || !same_label || parsed.expect.is_some() || parsed.resource_type.is_some() {
+        return Err(format!(
+            "semver {v} of {path:?}: the reference does not parse back as that path at \
+             semver {v}"
+        ));
+    }
+    Ok(())
+}
+
+/// The semver label recorded on an entity, if any.
+fn recorded_semver(e: &Entity) -> Option<&semver::Version> {
+    e.meta.as_ref().and_then(|m| m.semver.as_ref())
+}
+
+/// Whether a recorded revision holds the same content as a publish/import with
+/// canonical digest `digest` and raw hash `sha`.
+///
+/// ⚠ When the body is present its digest is **computed from the body** and
+/// `meta.canonical_digest` is never trusted (a raw gate-on `register` stores meta
+/// unverified, so it may disagree with the body). A body `canonical_digest`
+/// refuses is identified by `content_sha256`. Only when the body is absent is
+/// `meta.canonical_digest` used ([`digest_of`]), else `content_sha256`.
+fn holds_content(e: &Entity, digest: &Digest, sha: &str) -> bool {
+    match e.content.as_deref() {
+        Some(body) => match canonical_digest(body) {
+            Ok(d) => &d == digest,
+            Err(_) => e.content_sha256 == sha,
+        },
+        None => match digest_of(e).0 {
+            Some(d) => &d == digest,
+            None => e.content_sha256 == sha,
+        },
+    }
+}
+
+/// What the publish/import decision concluded, before any append.
+enum PublishPlan {
+    /// The path already holds the content: append nothing, return this revision and
+    /// the original forward op's sequence.
+    Dedup { revision: u32, op_seq: u64 },
+    /// Append a new revision.
+    Append { revision: u32 },
+}
+
 impl CatalogStore {
     /// Open all four datasets under one root.
     pub fn open(cfg: &StoreConfig) -> Result<Self> {
@@ -219,6 +327,7 @@ impl CatalogStore {
                 .map_err(from_ehdb)?,
             shard_count: cfg.shard_count,
             v2_writes: cfg.resolve_v2_writes(),
+            repair_watermark: 0,
         })
     }
 
@@ -264,13 +373,20 @@ impl CatalogStore {
     /// Refuses, unless v2 writes are on, any op a v1.0.x reader cannot read
     /// ([`EntityOp::is_v2`]): a `Lifecycle` op, a `Registered` entity carrying
     /// `meta`, or any envelope `actor`. Same error and status as the c2 gate.
+    ///
+    /// PR 12: a row under a revision-index key (`\u{1}digest/`, `\u{1}semver/`) is
+    /// v2 **whatever its envelope says** ([`is_revision_index_row`]); it is refused
+    /// with the gate off even if it somehow lacked the actor.
     fn check_v2_entity_write(&self, op: &EntityOp) -> Result<()> {
-        if self.v2_writes || !op.is_v2() {
+        if self.v2_writes || !(op.is_v2() || is_revision_index_row(op)) {
             return Ok(());
         }
         let what = match &op.op {
             EntityOpKind::Lifecycle { .. } => "a lifecycle op",
             EntityOpKind::Registered(e) if e.is_v2() => "`Entity.meta` on a registration",
+            EntityOpKind::TypeIndex { index, .. } if is_revision_index_key(index) => {
+                "a digest/semver index row"
+            }
             // Only the envelope is left: a v1 payload with `actor: Some`.
             EntityOpKind::Registered(_)
             | EntityOpKind::Archived { .. }
@@ -292,6 +408,14 @@ impl CatalogStore {
         // such a record would not deserialize back.
         op.check_actor_placement()
             .map_err(|e| CatalogError::InvalidIdentifier(format!("{:?}: {e}", op.path)))?;
+        // §2.1 again, PR 12: a revision-index row is written only by a v2 operation,
+        // so its actor must be in the envelope. Refused whatever the gate says.
+        if is_revision_index_row(&op) && op.actor.is_none() {
+            return Err(CatalogError::InvalidIdentifier(format!(
+                "{:?}: a digest/semver index row must carry the envelope `actor`",
+                op.path
+            )));
+        }
         self.check_v2_entity_write(&op)?;
         self.entities.append_writer_assigned(op).map_err(from_ehdb)
     }
@@ -413,7 +537,68 @@ impl CatalogStore {
             .read_index_after(&entity.path, 0)
             .map_err(from_ehdb)?;
         Self::check_single_type(entity, &ops)?;
+        Self::check_registration_semver(entity, &ops)?;
         Self::check_version_immutable(entity, ops)
+    }
+
+    /// **PR 12: semver uniqueness for a raw meta-carrying registration** (gate on;
+    /// PR 11 lets `register` store a `meta` as given). A semver label bound to any
+    /// *other* version of the path (compared by [`semver_identity`], i.e. ignoring
+    /// build metadata, ADR-2) is refused with `already exists:`, so the label stays
+    /// unique per path whichever write path recorded it. The same version is left to
+    /// the immutability rule (a same-hash replay is still a no-op).
+    ///
+    /// ⚠ This is the only PR 12 invariant a raw `register` enforces: it still writes
+    /// no `\u{1}digest`/`\u{1}semver` row, allocates no revision and does not check
+    /// `meta.canonical_digest` against the body. `publish` / `import` are the v2
+    /// write paths.
+    fn check_registration_semver(entity: &Entity, ops: &[EntityOp]) -> Result<()> {
+        let Some(wanted) = recorded_semver(entity) else {
+            return Ok(());
+        };
+        let id = semver_identity(wanted);
+        for (version, (_, e)) in Self::recorded_by_version(ops) {
+            if version == entity.version {
+                continue;
+            }
+            if let Some(v) = recorded_semver(&e).filter(|v| semver_identity(v) == id) {
+                return Err(CatalogError::AlreadyExists(format!(
+                    "{:?}: semver {wanted} is already bound to version {version} (as {v}); \
+                     a semver label is unique per path and never re-pointed",
+                    entity.path
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The latest `Registered` op of **every** version of a path, from its forward
+    /// `ops`: `version → (op_seq, entity)`. Folded per version with
+    /// [`fold_latest_by`] (never `.last()`); archived and restored versions included
+    /// (an archive never erases a registration), lifecycle and type-index rows
+    /// excluded. The shared definition of "recorded" for PR 9-style checks and for
+    /// publish/import.
+    fn recorded_by_version(ops: &[EntityOp]) -> BTreeMap<u32, (u64, Entity)> {
+        let registered: Vec<&EntityOp> = ops
+            .iter()
+            .filter(|o| match &o.op {
+                EntityOpKind::Registered(_) => true,
+                EntityOpKind::Archived { .. }
+                | EntityOpKind::Restored
+                | EntityOpKind::Lifecycle { .. }
+                | EntityOpKind::TypeIndex { .. } => false,
+            })
+            .collect();
+        fold_latest_by(registered, |o| o.version)
+            .into_iter()
+            .filter_map(|(v, o)| match &o.op {
+                EntityOpKind::Registered(e) => Some((v, (o.op_seq, (**e).clone()))),
+                EntityOpKind::Archived { .. }
+                | EntityOpKind::Restored
+                | EntityOpKind::Lifecycle { .. }
+                | EntityOpKind::TypeIndex { .. } => None,
+            })
+            .collect()
     }
 
     /// **One resource type per path** (design/unified-catalog.md §7 row 10).
@@ -602,6 +787,17 @@ impl CatalogStore {
     /// ⚠ Archive is **not** a lifecycle state (§2.3): it appends an `Archived` op and
     /// never touches the revision's lifecycle, which [`Self::revisions`] keeps
     /// showing next to the distinct `archived` flag.
+    ///
+    /// # Permissive on unregistered versions (decision, PR 12 review)
+    ///
+    /// `archive` does **not** check that `(path, version)` was ever registered: an
+    /// unregistered version gets an orphan `Archived` op, exactly as in v1 (the v1
+    /// `DELETE /api/catalog/objects/{path}?version=N` route checks only that the
+    /// path has *some* live version, and answers 200). Kept on purpose: a v1 store
+    /// may already hold such orphans, so tightening this would not protect existing
+    /// data, and `store_err` would map a `not found:` here to 500. Instead
+    /// [`Self::publish`] skips past, and [`Self::import`] refuses, any revision that
+    /// already carries forward ops, so no revision is ever born archived.
     pub fn archive(&mut self, path: &str, version: u32, at: i64) -> Result<u64> {
         let op = EntityOp {
             // Assigned by the engine in `append_writer_assigned`; see
@@ -622,10 +818,35 @@ impl CatalogStore {
     /// ⚠ Restore clears only the `archived` flag; it never resets or reverses the
     /// revision's lifecycle (a yanked revision stays yanked).
     ///
-    /// TODO(PR 12, design §2.3 / §7 row 12): refuse `Restored` on a revision whose
-    /// latest lifecycle op is `Yanked`. Not done in PR 11 (reader release), which
-    /// keeps the v1 restore route's behaviour unchanged.
+    /// # Refused on a yanked revision (design §2.3; PR 12)
+    ///
+    /// `Restored` applies only to legacy archives and never reverses a yank: when
+    /// the revision's latest lifecycle op is `Yanked`, the restore is refused with
+    /// [`CatalogError::InvalidState`] (`invalid state: restore refused: …`) and
+    /// nothing is appended. Checked whatever the v2 gate says (with the gate off a
+    /// lifecycle op can only have been written earlier with it on). ⚠ The v1
+    /// `POST /api/catalog/restore` route maps `invalid state` to **500** today
+    /// (`store_err`); PR 20 should map it to 409. Archiving a yanked revision stays
+    /// allowed (archive and lifecycle are independent axes).
+    ///
+    /// Like [`Self::archive`], restore of a never-registered version is permissive
+    /// (it appends an orphan `Restored`); publish/import treat that version as
+    /// orphaned too.
     pub fn restore(&mut self, path: &str, version: u32) -> Result<u64> {
+        let ops: Vec<EntityOp> = self
+            .entities
+            .read_index_after(path, 0)
+            .map_err(from_ehdb)?
+            .into_iter()
+            .filter(|o| o.version == version && !o.op.is_type_index())
+            .collect();
+        if catalog_model::revision::fold_lifecycle(ops.iter().map(|o| &o.op)).is_terminal() {
+            return Err(CatalogError::InvalidState(format!(
+                "restore refused: {path:?} version {version} is yanked; `Restored` applies \
+                 only to legacy archives and never reverses a yank (republish as a new \
+                 revision)"
+            )));
+        }
         let op = EntityOp {
             // Assigned by the engine in `append_writer_assigned`; see
             // `Dataset::assign_sort_key`. A placeholder here, never the real key.
@@ -694,17 +915,8 @@ impl CatalogStore {
         }
         assert_forward_path_is_not_a_synthetic_key(path)
             .map_err(CatalogError::InvalidIdentifier)?;
-        let actor = actor.trim().to_string();
+        let actor = validate_actor(&actor, "a lifecycle op")?;
         let bad = |m: String| Err(CatalogError::InvalidIdentifier(m));
-        if actor.is_empty() {
-            return bad("a lifecycle op needs a non-empty actor".into());
-        }
-        if actor.len() > MAX_ACTOR_BYTES || actor.chars().any(char::is_control) {
-            return bad(format!(
-                "a lifecycle op actor must be at most {MAX_ACTOR_BYTES} bytes without \
-                 control characters"
-            ));
-        }
         if let Some(r) = &reason {
             if r.trim().is_empty() || r.len() > MAX_LIFECYCLE_REASON_BYTES {
                 return bad(format!(
@@ -759,6 +971,702 @@ impl CatalogStore {
             // §2.1: a lifecycle op carries its actor inline, never in the envelope.
             actor: None,
         })
+    }
+
+    // --- v2 publish / import (PR 12) ------------------------------------------
+
+    /// **Publish one version: the store allocates the revision** (design
+    /// §2.3, §3.2 `catalog.registered` with `meta`, §3.4 "publish"; roadmap PR 12).
+    ///
+    /// Checked in this order, under the single writer (`&mut self`), and **every
+    /// refusal happens before any row is appended** (nothing is written to c1–c4):
+    ///
+    /// 1. **The v2 gate.** With v2 writes off: `invalid identifier: v2 write refused:
+    ///    a publish …` (HTTP 400 class, as PR 6 / PR 11), whatever else is wrong.
+    /// 2. **Inputs** (`invalid identifier:`): `path` is a canonical
+    ///    [`CatalogPath`] (so it has no control character and can never be, or be
+    ///    confused with, a `\u{1}` synthetic key or the `\u{1f}` semver separator);
+    ///    `resource_type` is non-empty, lowercase and trimmed (refused, never
+    ///    rewritten); the actor follows the lifecycle-op rules (stored trimmed);
+    ///    `meta` passes [`catalog_model::VersionMeta::validate`]; the content has a
+    ///    canonical digest ([`canonical_digest`]; content that is not one YAML/JSON
+    ///    document **cannot be published**, and the error never echoes it);
+    ///    `meta.canonical_digest` equals it; and a semver, when given, is
+    ///    selectable: `<path>@<semver>` parses back as a canonical
+    ///    [`CatalogRef`] at [`VersionSelector::Semver`] equal to the label, within
+    ///    the 2048-byte reference limit.
+    ///    * **ASSUMPTION — `server:` source on publish:** `meta.source =
+    ///      "server:<catalog_id>"` (§3.6) is accepted on `publish` too, not only on
+    ///      `import`; the store does not tie a source to an operation. Restricting
+    ///      who may claim server provenance is the callers' authorization (PR 20).
+    /// 3. **One resource type per path** (PR 10, [`Self::check_single_type`]), over
+    ///    the same one read of the path's forward history as everything below.
+    /// 4. **Dedup by canonical digest, per path** (§2.3). Decided from the path's
+    ///    authoritative forward `Registered` rows — never from the `\u{1}digest`
+    ///    index alone, so a crash that lost an index row can never produce a second
+    ///    revision of the same content. A recorded revision "holds" the content when
+    ///    its canonical digest (**computed from its body** when it has one —
+    ///    `meta.canonical_digest` is never trusted over the body — else its
+    ///    `meta`'s) equals the request's, or — for a legacy revision with no
+    ///    digest — when its `content_sha256` does. Only **resolvable** revisions
+    ///    count: `Published`, `Deprecated` (and `Draft`) revisions that are not
+    ///    archived (restored ones count again). A **yanked** revision and a
+    ///    **legacy-archived** (archived, not restored) one are skipped, so the same
+    ///    content published again gets a **new** revision — §2.3 "a yanked version
+    ///    that must come back is republished as a new revision", §2.2 archived
+    ///    revisions are unresolvable. A hit returns that revision with
+    ///    `deduplicated: true` and the original forward `op_seq`, appending nothing.
+    ///    When several eligible revisions hold it (a republish after a yank, an
+    ///    import, or a legacy store), the **highest** is returned (deterministic).
+    ///    A **legacy v1 revision** holding the content dedups too, and does so
+    ///    **permanently**: nothing is appended, so it stays without digest/semver
+    ///    index rows (the repair only indexes v2 forward rows) and is not listed by
+    ///    [`Self::paths_with_digest`].
+    ///    * **ASSUMPTION — same digest, semver:** no semver requested, or exactly
+    ///      the semver the revision already carries, is the idempotent dedup. A
+    ///      *different* semver, or a semver for a revision recorded without one, is
+    ///      refused with `already exists:` — a label is never silently dropped,
+    ///      added to an existing revision later, or re-pointed (ADR-2: "set at most
+    ///      once per revision").
+    /// 5. **Semver uniqueness per path** (§2.3): a requested semver already bound to
+    ///    another revision of the path — **any** recorded revision, yanked and
+    ///    archived ones included, so a label is never reused — is refused with `already exists:`, never re-pointed. Compared
+    ///    ignoring build metadata ([`semver_identity`], ADR-2). Decided from the
+    ///    forward rows, like dedup.
+    /// 6. **Allocate** `revision = max(version of every Registered op ever written
+    ///    for the path) + 1` — archived, restored and legacy v1 versions included,
+    ///    so a revision number is never reused; `1` for a fresh path. **Orphan
+    ///    skip (PR 12 review):** a candidate revision that already carries forward
+    ///    ops although it was never registered — an orphan `Archived`/`Restored`
+    ///    left by the permissive legacy [`Self::archive`] / [`Self::restore`] (or
+    ///    the v1 `DELETE` route) — is skipped, so a new revision is never born
+    ///    archived; the skipped number stays a permanent hole.
+    ///
+    /// Then append, **forward row first** (§3.4 crash ordering): the `Registered`
+    /// entity (`content`, raw `content_sha256`, `meta` copied in, envelope `actor`),
+    /// the type-index row, the `\u{1}digest/<hex>` row and, with a semver, the
+    /// `\u{1}semver/<path>\u{1f}<semver>` row — each index row in the
+    /// [`revision_index_op`] shape with the envelope `actor`. A crash between
+    /// them leaves the forward row authoritative: a replay still dedups (step 4), a
+    /// conflicting semver is still refused (step 5), and [`Self::tick`] re-derives
+    /// the missing index rows.
+    ///
+    /// **Initial lifecycle (decision):** none is written; every published revision
+    /// starts `Published` (the §3.5 upcast of "no lifecycle op"). A `Draft` start is
+    /// **deferred**: written as a separate lifecycle row after the forward row, a
+    /// crash between the two would leave a revision meant to be a draft visible as
+    /// `Published` (selectable by `Latest`); written before it, an orphaned draft row
+    /// would be inherited by whatever revision next took that number. Making the
+    /// initial state impossible to lose needs it inside the `Registered` record — a
+    /// persisted-format change outside §2.1's list, so an owner decision for a later
+    /// PR.
+    ///
+    /// **Not done here** (later PRs): extraction of edges/attributes (a publish
+    /// writes no c2/c3 rows), the secret-material scan (PR 20), refusing the
+    /// reserved `system` namespace (PR 20), and HTTP routes (PR 20).
+    pub fn publish(&mut self, req: PublishRequest) -> Result<Published> {
+        self.publish_or_import(req, None)
+    }
+
+    /// **Import one version at a caller-supplied revision** — the internal-scope
+    /// ADR-2 exception used for seeding (§3.6, `revision = server version`) and the
+    /// shadow dual-write (§4.5); roadmap PR 12. `publish` never takes a revision.
+    ///
+    /// Same gate (`… v2 write refused: an import …`), input validation and PR 10
+    /// type rule as [`Self::publish`], in the same order and before any append.
+    /// `revision` 0 is refused (`invalid identifier:`). Then, with `max` the highest
+    /// version of any `Registered` op ever written for the path (0 for a fresh path):
+    ///
+    /// * **`(path, revision)` already recorded with the same content** (same rule as
+    ///   publish dedup): an idempotent replay — `deduplicated: true`, the original
+    ///   `op_seq`, nothing appended. The same-digest semver rule of publish applies
+    ///   (no semver or the recorded one; anything else `already exists:`).
+    /// * **`(path, revision)` recorded with different content:** `already exists:`
+    ///   naming the path and revision, never the content (HTTP 409 today).
+    /// * **`revision > max + 1` (a gap):** refused as `invalid state: import gap: …`
+    ///   with the **expected** revision in the message, so the caller back-fills in
+    ///   order. ⚠ `catalog-api`'s `store_err` maps `invalid state` to **500** today;
+    ///   PR 20's import route must map it to 409 (as for the lifecycle refusal).
+    /// * **`revision < max + 1` and never recorded (a hole below `max`,** e.g. a
+    ///   legacy v1 path registered at 1 and 5): refused as `invalid state: import
+    ///   hole: …` (500 today, 409 in PR 20). Import never fills a hole: the
+    ///   history below `max` is already decided, and accepting a back-dated revision
+    ///   would let `max+1`-style reasoning diverge between the store and the server.
+    /// * **`revision == max + 1` but already carrying forward ops** (an orphan
+    ///   `Archived`/`Restored` appended by the permissive legacy [`Self::archive`] /
+    ///   [`Self::restore`] for a never-registered version): refused as `invalid
+    ///   state: import refused: …` (500 today, 409 in PR 20), appending nothing —
+    ///   the imported revision would otherwise be born archived. Unlike publish,
+    ///   import cannot skip past it: the revision is the caller's.
+    /// * **`revision == max + 1`:** appended exactly like a publish at that revision,
+    ///   after semver uniqueness (publish step 5). An **earlier revision already
+    ///   holding the same digest does not block it** (§3.4, §7 row 12, ADR-2): the
+    ///   server's history is replayed as is, so a path may hold several revisions
+    ///   with one digest (otherwise seeding such a path would be blocked for good).
+    ///   [`Self::paths_with_digest`] then reports the highest of them.
+    ///
+    /// **ASSUMPTION — import creates only live revisions.** §3.6 server-export
+    /// rows carry `archived_at`, but `import` always writes `archived_at: None`:
+    /// PR 12's scope is next-revision append or same-digest replay. Seeding an
+    /// archived server row is `import` followed by
+    /// [`archive(path, revision, at)`](Self::archive) by the caller (PR 20/22). A
+    /// crash between the two leaves a live revision; the caller's idempotent
+    /// replay (the import returns `deduplicated: true`) then archives it. A replay
+    /// of the import after the archive dedups and never un-archives it.
+    ///
+    /// **Provenance:** §3.6 records `meta.source = "server:<catalog_id>"` for a
+    /// seeded revision; `VersionMeta` accepts that form from this release on (the
+    /// reader must accept it before PR 20/22 write it). The store does not require
+    /// any particular `source` on import.
+    pub fn import(&mut self, req: PublishRequest, revision: u32) -> Result<Published> {
+        self.publish_or_import(req, Some(revision))
+    }
+
+    fn publish_or_import(&mut self, req: PublishRequest, import: Option<u32>) -> Result<Published> {
+        let what = if import.is_some() {
+            "an import"
+        } else {
+            "a publish"
+        };
+        // 1. The gate, before anything else (and before any read).
+        if !self.v2_writes {
+            return Err(v2_write_refused(&format!(
+                "{what} (a registration carrying `Entity.meta` and an envelope `actor`)"
+            )));
+        }
+        // 2. Inputs.
+        let (actor, digest, sha) = Self::validate_publish(&req, what)?;
+        if import == Some(0) {
+            return Err(CatalogError::InvalidIdentifier(format!(
+                "{:?}: revision 0 cannot be imported; revisions start at 1",
+                req.path
+            )));
+        }
+        let entity = Entity {
+            resource_type: req.resource_type,
+            path: req.path,
+            // Placeholder until the plan below allocates or confirms it.
+            version: 0,
+            entity_id: req.entity_id,
+            content: Some(req.content),
+            content_sha256: sha,
+            archived_at: None,
+            meta: Some(req.meta),
+        };
+        // 3.–6. Over one read of the path's forward history.
+        let ops = self
+            .entities
+            .read_index_after(&entity.path, 0)
+            .map_err(from_ehdb)?;
+        Self::check_single_type(&entity, &ops)?;
+        let plan = Self::plan_publish(&entity, &digest, &ops, import)?;
+        let revision = match plan {
+            PublishPlan::Dedup { revision, op_seq } => {
+                return Ok(Published {
+                    revision,
+                    op_seq,
+                    deduplicated: true,
+                    canonical_digest: digest,
+                });
+            }
+            PublishPlan::Append { revision } => revision,
+        };
+        let mut entity = entity;
+        entity.version = revision;
+        // Checked above; nothing has been appended since (single writer).
+        let mut op_seq = None;
+        for op in Self::publish_rows(entity, &actor) {
+            let seq = self.append_entity(op)?;
+            op_seq.get_or_insert(seq);
+        }
+        Ok(Published {
+            revision,
+            op_seq: op_seq.expect("publish_rows always yields the forward row first"),
+            deduplicated: false,
+            canonical_digest: digest,
+        })
+    }
+
+    /// Step 2 of publish/import: returns `(trimmed actor, canonical digest, raw
+    /// content_sha256)`. Every refusal is `invalid identifier:` and never echoes the
+    /// content.
+    fn validate_publish(req: &PublishRequest, what: &str) -> Result<(String, Digest, String)> {
+        let bad = |m: String| CatalogError::InvalidIdentifier(m);
+        CatalogPath::parse(&req.path).map_err(|e| bad(format!("{what}: {e}")))?;
+        // Redundant with the canonical-path rule (no control characters), kept as
+        // the same backstop every forward c1 write has.
+        assert_forward_path_is_not_a_synthetic_key(&req.path).map_err(bad)?;
+        let t = &req.resource_type;
+        if t.is_empty() || *t != t.trim().to_lowercase() || t.chars().any(char::is_control) {
+            return Err(bad(format!(
+                "{what}: resource type {t:?} must be non-empty, lowercase and without \
+                 surrounding whitespace (the store's canonical form)"
+            )));
+        }
+        let actor = validate_actor(&req.actor, what)?;
+        req.meta
+            .validate()
+            .map_err(|e| bad(format!("{what} of {:?}: {e}", req.path)))?;
+        if let Some(v) = &req.meta.semver {
+            check_semver_reference(&req.path, v).map_err(|e| bad(format!("{what}: {e}")))?;
+        }
+        let digest = canonical_digest(&req.content).map_err(|_| {
+            bad(format!(
+                "{what} of {:?}: the content is not a single YAML/JSON document, so it has \
+                 no canonical digest and cannot be published (content not echoed)",
+                req.path
+            ))
+        })?;
+        if req.meta.canonical_digest != digest {
+            return Err(bad(format!(
+                "{what} of {:?}: meta.canonical_digest {} does not match the content's \
+                 canonical digest {digest}",
+                req.path, req.meta.canonical_digest
+            )));
+        }
+        let sha = Digest::sha256(req.content.as_bytes()).hex().to_string();
+        Ok((actor, digest, sha))
+    }
+
+    /// Steps 4–6 of publish (`import: None`) and the import matrix
+    /// (`import: Some(revision)`), from the path's forward `ops`. Pure.
+    fn plan_publish(
+        entity: &Entity,
+        digest: &Digest,
+        ops: &[EntityOp],
+        import: Option<u32>,
+    ) -> Result<PublishPlan> {
+        let path = &entity.path;
+        let wanted = recorded_semver(entity);
+        let recorded = Self::recorded_by_version(ops);
+        let max = recorded.keys().next_back().copied().unwrap_or(0);
+        // Revisions publish may dedup onto: not yanked, not legacy-archived (§2.2,
+        // §2.3 — those are unresolvable, so identical content gets a new revision).
+        let mut per_version: BTreeMap<u32, Vec<&EntityOpKind>> = BTreeMap::new();
+        for o in ops.iter().filter(|o| !o.op.is_type_index()) {
+            per_version.entry(o.version).or_default().push(&o.op);
+        }
+        let dedup_eligible = |v: &u32| {
+            per_version
+                .get(v)
+                .and_then(|ops| RevisionView::fold(ops.iter().copied()))
+                .is_some_and(|r| !r.archived && !r.lifecycle.is_terminal())
+        };
+        // Ascending by revision.
+        let holding: Vec<(u32, u64, &Entity)> = recorded
+            .iter()
+            .filter(|(v, (_, e))| {
+                dedup_eligible(v) && holds_content(e, digest, &entity.content_sha256)
+            })
+            .map(|(v, (seq, e))| (*v, *seq, e))
+            .collect();
+        // A version above `max` can still carry forward ops: an orphan `Archived`
+        // (or `Restored`) appended by the permissive legacy `archive()`/`restore()`
+        // (or the v1 `DELETE` / restore routes) for a version that was never
+        // registered. A revision allocated there would be born archived, so
+        // publish skips past it and import refuses it (P2, PR 12 review).
+        let orphaned = |v: u32| per_version.contains_key(&v);
+        let exhausted = || {
+            CatalogError::InvalidState(format!(
+                "{path:?}: the revision space is exhausted (revision {max} is u32::MAX, or \
+                 every revision above it carries orphan archive/restore ops)"
+            ))
+        };
+        let expected = max.checked_add(1).ok_or_else(exhausted);
+        let next = expected.clone().and_then(|mut v| {
+            while orphaned(v) {
+                v = v.checked_add(1).ok_or_else(exhausted)?;
+            }
+            Ok(v)
+        });
+
+        match import {
+            None => {
+                if !holding.is_empty() {
+                    return Self::dedup_or_label_conflict(path, &holding, wanted);
+                }
+                Self::check_semver_free(path, &recorded, wanted)?;
+                Ok(PublishPlan::Append { revision: next? })
+            }
+            Some(revision) => {
+                if let Some((seq, e)) = recorded.get(&revision) {
+                    if holds_content(e, digest, &entity.content_sha256) {
+                        return Self::dedup_or_label_conflict(path, &[(revision, *seq, e)], wanted);
+                    }
+                    return Err(CatalogError::AlreadyExists(format!(
+                        "{path:?} revision {revision} is already recorded with a different \
+                         canonical digest; an import never overwrites a revision (content not \
+                         echoed)"
+                    )));
+                }
+                let expected = expected?;
+                if revision > expected {
+                    let orphan_note = if orphaned(expected) {
+                        format!(
+                            " (note: revision {expected} already carries orphan archive/restore \
+                             ops, so importing it is refused too; this path cannot be imported \
+                             past {max})"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return Err(CatalogError::InvalidState(format!(
+                        "import gap: {path:?} has revisions up to {max}; the next expected \
+                         revision is {expected}, refusing revision {revision} — back-fill the \
+                         missing revisions in order{orphan_note}"
+                    )));
+                }
+                if revision < expected {
+                    return Err(CatalogError::InvalidState(format!(
+                        "import hole: {path:?} revision {revision} was never recorded and lies \
+                         below the next expected revision {expected}; an import never fills a \
+                         hole in a path's history"
+                    )));
+                }
+                if orphaned(revision) {
+                    return Err(CatalogError::InvalidState(format!(
+                        "import refused: {path:?} revision {revision} was never registered but \
+                         already carries archive/restore ops (an orphan legacy archive); \
+                         importing it would create a revision born archived"
+                    )));
+                }
+                // An earlier revision holding the same digest does not block the
+                // import (§3.4, §7 row 12, ADR-2): the server's history is replayed
+                // as is, so a path may hold several revisions with one digest.
+                Self::check_semver_free(path, &recorded, wanted)?;
+                Ok(PublishPlan::Append { revision })
+            }
+        }
+    }
+
+    /// The same-content outcome: dedup, unless the request's semver is not exactly
+    /// the one the revision carries (see the ASSUMPTION on [`Self::publish`]).
+    /// `holding` is ascending by revision and non-empty.
+    fn dedup_or_label_conflict(
+        path: &str,
+        holding: &[(u32, u64, &Entity)],
+        wanted: Option<&semver::Version>,
+    ) -> Result<PublishPlan> {
+        let pick = match wanted {
+            None => holding.last(),
+            Some(w) => holding
+                .iter()
+                .rev()
+                .find(|(_, _, e)| recorded_semver(e) == Some(w)),
+        };
+        if let Some((revision, op_seq, _)) = pick {
+            return Ok(PublishPlan::Dedup {
+                revision: *revision,
+                op_seq: *op_seq,
+            });
+        }
+        let (revision, _, e) = holding.last().expect("non-empty");
+        let has = match recorded_semver(e) {
+            Some(v) => format!("semver {v}"),
+            None => "no semver".to_string(),
+        };
+        Err(CatalogError::AlreadyExists(format!(
+            "{path:?} already holds this content at revision {revision} with {has}; refusing \
+             semver {}: a semver label is set at most once per revision (never added later, \
+             changed or re-pointed)",
+            wanted.expect("pick is Some when wanted is None")
+        )))
+    }
+
+    /// Semver uniqueness per path: `wanted` must not label any recorded revision
+    /// (compared by [`semver_identity`]).
+    fn check_semver_free(
+        path: &str,
+        recorded: &BTreeMap<u32, (u64, Entity)>,
+        wanted: Option<&semver::Version>,
+    ) -> Result<()> {
+        let Some(w) = wanted else {
+            return Ok(());
+        };
+        let id = semver_identity(w);
+        for (version, (_, e)) in recorded {
+            if let Some(v) = recorded_semver(e).filter(|v| semver_identity(v) == id) {
+                return Err(CatalogError::AlreadyExists(format!(
+                    "{path:?}: semver {w} is already bound to revision {version} (as {v}); a \
+                     semver label is never re-pointed or reused"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// **The rows of one publish/import, in append order** (§3.4: forward row
+    /// first, then the synthetic rows): the `Registered` forward row, the type-index
+    /// row, the `\u{1}digest` row and, with a semver, the `\u{1}semver` row. Every
+    /// one carries `actor` in its envelope (§2.1). The single definition, so the
+    /// crash-simulation tests write exactly what `publish` writes. Public only so
+    /// the rollback-limit test (`tests/v1_reader_rejects_v2_records.rs`) checks the
+    /// production rows; it appends nothing.
+    #[doc(hidden)]
+    pub fn publish_rows(entity: Entity, actor: &str) -> Vec<EntityOp> {
+        let path = entity.path.clone();
+        let revision = entity.version;
+        let meta = entity
+            .meta
+            .clone()
+            .expect("a published entity carries meta");
+        let mut rows = vec![
+            EntityOp {
+                op_seq: 0,
+                path: path.clone(),
+                version: revision,
+                op: EntityOpKind::Registered(Box::new(entity.clone())),
+                actor: Some(actor.to_string()),
+            },
+            EntityOp {
+                op_seq: 0,
+                path: path.clone(),
+                // A type row is about the path: version 0, as `write_type_index`.
+                version: 0,
+                op: EntityOpKind::TypeIndex {
+                    index: crate::datasets::type_key(&entity.resource_type),
+                    path: path.clone(),
+                    live: true,
+                },
+                actor: Some(actor.to_string()),
+            },
+            revision_index_op(digest_key(&meta.canonical_digest), &path, revision, actor),
+        ];
+        if let Some(v) = &meta.semver {
+            rows.push(revision_index_op(
+                semver_key(&path, v),
+                &path,
+                revision,
+                actor,
+            ));
+        }
+        rows
+    }
+
+    /// **Every path holding `digest`, with its revision** — the global
+    /// `\u{1}digest` index (§2.2, §3.1), folded **per path** (never `.last()`: many
+    /// paths share one digest key). Sorted by path.
+    ///
+    /// Digest rows are keyed `(path, revision)`, and a path may hold several
+    /// revisions with one digest (an import replaying the server's history, or a
+    /// republish after a yank/archive). The fold is deterministic: rows fold per
+    /// `(path, revision)` (latest wins), and of the live **index rows** the
+    /// **highest indexed revision** per path is returned — never "whichever row was appended last"
+    /// (a `tick()` repair may append rows out of revision order).
+    ///
+    /// Lists what `publish` / `import` (and the `tick()` repair) indexed. A legacy
+    /// v1 revision, or one written by a raw meta-carrying `register`, has no index
+    /// row and is not listed, even when its body has this digest (a PR 19 bare-digest
+    /// resolve must decide whether to also consult forward rows).
+    ///
+    /// ⚠ **Lifecycle and archive are not applied.** Revision-index rows are always
+    /// live (nothing tombstones them), so the returned revision may be **yanked or
+    /// archived**; PR 19's resolve must apply both before selecting it.
+    pub fn paths_with_digest(&self, digest: &Digest) -> Result<Vec<(String, u32)>> {
+        let ops = self
+            .entities
+            .read_index_after(&digest_key(digest), 0)
+            .map_err(from_ehdb)?;
+        Ok(Self::fold_revision_rows(ops).into_iter().collect())
+    }
+
+    /// The revision of `path` carrying the semver label `semver`, from the
+    /// `\u{1}semver` index (§3.1), or `None`. Matched by [`semver_identity`]
+    /// (build metadata ignored, ADR-2).
+    pub fn revision_by_semver(&self, path: &str, semver: &semver::Version) -> Result<Option<u32>> {
+        let ops = self
+            .entities
+            .read_index_after(&semver_key(path, semver), 0)
+            .map_err(from_ehdb)?;
+        Ok(Self::fold_revision_rows(ops).remove(path))
+    }
+
+    /// Fold revision-index rows per `(path, revision)` (latest row wins), keep the
+    /// live ones whose payload path matches the envelope, and return the **highest
+    /// indexed** revision per path (lifecycle/archive not applied; PR 19 resolve
+    /// must) (deterministic whatever the append order). Any other
+    /// op kind under such a key is impossible (exact-key reads, disjoint key
+    /// spaces) and is dropped.
+    fn fold_revision_rows(ops: Vec<EntityOp>) -> BTreeMap<String, u32> {
+        let rows: Vec<EntityOp> = ops
+            .into_iter()
+            .filter(|o| match &o.op {
+                EntityOpKind::TypeIndex { index, path, .. } => {
+                    is_revision_index_key(index) && *path == o.path
+                }
+                EntityOpKind::Registered(_)
+                | EntityOpKind::Archived { .. }
+                | EntityOpKind::Restored
+                | EntityOpKind::Lifecycle { .. } => false,
+            })
+            .collect();
+        let mut out: BTreeMap<String, u32> = BTreeMap::new();
+        // BTreeMap order: ascending (path, revision), so the last insert per path
+        // is its highest indexed revision.
+        for ((path, revision), o) in fold_latest_by(rows, |o| (o.path.clone(), o.version)) {
+            match o.op {
+                EntityOpKind::TypeIndex { live: true, .. } => {
+                    out.insert(path, revision);
+                }
+                EntityOpKind::TypeIndex { live: false, .. }
+                | EntityOpKind::Registered(_)
+                | EntityOpKind::Archived { .. }
+                | EntityOpKind::Restored
+                | EntityOpKind::Lifecycle { .. } => {}
+            }
+        }
+        out
+    }
+
+    /// **The `tick()` repair pass** (§3.4; PR 12): re-derive the v2 index rows a
+    /// crash between a publish's forward row and its synthetic rows left missing.
+    /// Returns `(repaired, pending)`.
+    ///
+    /// * **Enumeration.** The c1 log is scanned with `ehdb-l0`'s
+    ///   `read_partition_after(shard, after_seq)` over every shard — the raw log, not
+    ///   the type index, because a crash before the type-index row would make the
+    ///   path invisible there. A row is a **v2 forward row** when it is `Registered`
+    ///   with `meta` **and** an envelope `actor`: exactly what `publish`/`import`
+    ///   write. A raw meta-carrying `register` (no actor) and every v1 row are left
+    ///   alone — v1 rows are never touched.
+    /// * **What is derived**, for each v2 forward row `(path, revision)`: its
+    ///   `\u{1}digest` row, its `\u{1}semver` row when `meta` has a semver, and a
+    ///   type-index row when the path's type-index rows, **folded** (latest wins),
+    ///   disagree with its current state — computed from [`Self::latest`] exactly as
+    ///   archive/restore compute it — or are absent. So a stale tombstone left by
+    ///   an all-archived path whose next publish crashed after its forward row is
+    ///   superseded, and an archived path is never resurrected. Digest/semver rows
+    ///   are compared by `(key, path, revision)`; present rows are never rewritten. Repaired rows carry the envelope actor
+    ///   [`REPAIR_ACTOR`].
+    /// * **Gate off:** a repair row is a v2 record, so nothing is written; the
+    ///   missing rows are counted as `pending` and the watermark is not advanced.
+    /// * **Idempotent:** a second pass finds every row present and appends nothing.
+    /// * **Cost.** The first pass after [`Self::open`] scans the whole c1 log once
+    ///   (O(c1 ops); ~1,600 objects expected, a few ops each), drained per shard in
+    ///   batches of [`REPAIR_SCAN_BATCH`] with `read_partition_after_limited` and
+    ///   keeping only each v2 row's type and `meta` (never its body), so peak
+    ///   memory is one part plus one batch plus the v2 metas, not the whole log —
+    ///   still under the API mutex plus one indexed read
+    ///   per distinct digest/semver/type key of the v2 rows found. After a pass with
+    ///   nothing pending, the in-memory watermark moves to the highest `op_seq`
+    ///   scanned, so later ticks read only what was appended since (normally
+    ///   nothing, or the rows of the last few publishes). With the gate off and rows
+    ///   pending, every tick rescans from the old watermark. A non-zero
+    ///   `Ticked::repair_pending` reports it, but nothing alerts on it yet: the
+    ///   caller must surface it (log/metric) for an operator to notice.
+    /// * **Deferred:** re-deriving a half-written **v1** registration's type-index
+    ///   row and extraction edges/attributes (the PR 9 follow-up). A v1 path has no
+    ///   v2 forward row, so this pass does not look at it.
+    fn repair_index_rows(&mut self) -> Result<(usize, usize)> {
+        let from = self.repair_watermark;
+        let mut scanned_to = from;
+        // Only what the derivation needs (resource type + meta), never the bodies.
+        let mut v2_forward: BTreeMap<(String, u32), (String, catalog_model::VersionMeta)> =
+            BTreeMap::new();
+        for shard in 0..self.shard_count {
+            // Drained in bounded batches (records arrive in sort-key order), so
+            // the peak is one part plus one batch, not the whole c1 log.
+            let mut cursor = from;
+            loop {
+                let batch = self
+                    .entities
+                    .read_partition_after_limited(shard, cursor, REPAIR_SCAN_BATCH)
+                    .map_err(from_ehdb)?;
+                let full = batch.len() >= REPAIR_SCAN_BATCH;
+                for op in batch {
+                    cursor = cursor.max(op.op_seq);
+                    scanned_to = scanned_to.max(op.op_seq);
+                    match op.op {
+                        EntityOpKind::Registered(e) if op.actor.is_some() => {
+                            let e = *e;
+                            if let Some(meta) = e.meta {
+                                v2_forward.insert((op.path, op.version), (e.resource_type, meta));
+                            }
+                        }
+                        EntityOpKind::Registered(_)
+                        | EntityOpKind::Archived { .. }
+                        | EntityOpKind::Restored
+                        | EntityOpKind::Lifecycle { .. }
+                        | EntityOpKind::TypeIndex { .. } => {}
+                    }
+                }
+                if !full {
+                    break;
+                }
+            }
+        }
+
+        let mut reads: BTreeMap<String, Vec<EntityOp>> = BTreeMap::new();
+        let mut missing: Vec<EntityOp> = Vec::new();
+        let mut type_checked: std::collections::BTreeSet<String> = Default::default();
+        for ((path, revision), (resource_type, meta)) in &v2_forward {
+            let mut keys = vec![digest_key(&meta.canonical_digest)];
+            if let Some(v) = &meta.semver {
+                keys.push(semver_key(path, v));
+            }
+            for key in keys {
+                let rows = self.read_cached(&mut reads, &key)?;
+                let present = rows.iter().any(|o| {
+                    o.version == *revision
+                        && matches!(&o.op, EntityOpKind::TypeIndex { path: p, live: true, .. } if p == path)
+                });
+                if !present {
+                    missing.push(revision_index_op(key, path, *revision, REPAIR_ACTOR));
+                }
+            }
+            if type_checked.insert(path.clone()) {
+                let key = crate::datasets::type_key(resource_type);
+                let rows = self.read_cached(&mut reads, &key)?;
+                // Fold the path's type-index rows (latest wins), never "any row":
+                // after every revision was archived, a publish that crashed after
+                // its forward row would otherwise leave the old tombstone
+                // authoritative forever.
+                let folded = rows.iter().rev().find_map(|o| match &o.op {
+                    EntityOpKind::TypeIndex { path: p, live, .. } if p == path => Some(*live),
+                    _ => None,
+                });
+                let live = self.latest(path)?.is_some();
+                if folded != Some(live) {
+                    missing.push(EntityOp {
+                        op_seq: 0,
+                        path: path.clone(),
+                        version: 0,
+                        op: EntityOpKind::TypeIndex {
+                            index: key,
+                            path: path.clone(),
+                            live,
+                        },
+                        actor: Some(REPAIR_ACTOR.to_string()),
+                    });
+                }
+            }
+        }
+
+        if !self.v2_writes {
+            if missing.is_empty() {
+                self.repair_watermark = scanned_to;
+            }
+            return Ok((0, missing.len()));
+        }
+        let repaired = missing.len();
+        for op in missing {
+            self.append_entity(op)?;
+        }
+        self.repair_watermark = scanned_to;
+        Ok((repaired, 0))
+    }
+
+    /// One exact-key c1 read, memoised for the duration of a repair pass.
+    fn read_cached<'a>(
+        &self,
+        cache: &'a mut BTreeMap<String, Vec<EntityOp>>,
+        key: &str,
+    ) -> Result<&'a Vec<EntityOp>> {
+        if !cache.contains_key(key) {
+            let rows = self.entities.read_index_after(key, 0).map_err(from_ehdb)?;
+            cache.insert(key.to_string(), rows);
+        }
+        Ok(&cache[key])
     }
 
     /// Recompute a path's presence in the type listing after an archive or restore.
@@ -1523,6 +2431,11 @@ impl CatalogStore {
 
     /// Seal any part older than [`SEAL_MAX_AGE`] on every dataset.
     ///
+    /// Finally runs the **repair pass** (PR 12, [`Self::repair_index_rows`]):
+    /// missing `\u{1}digest`/`\u{1}semver` rows (and a missing or stale type-index
+    /// row of a published path) are re-derived from v2 forward rows, idempotently; with v2
+    /// writes off nothing is written and the count is reported as `repair_pending`.
+    ///
     /// ⚠⚠ **This must be called on a timer.** `seal_max_age` alone is inert on
     /// exactly the shard it protects: an idle shard takes no appends, so nothing
     /// triggers a size- or count-based seal, and the records never reach the
@@ -1557,6 +2470,15 @@ impl CatalogStore {
     /// It runs **after** the merges in the same tick so the manifest swap has already
     /// dropped the sources — reclaiming first would find nothing unreferenced and
     /// report a healthy `0`.
+    ///
+    /// # The PR 12 repair pass, last
+    ///
+    /// After seal/merge/reclaim (and their metrics) the tick runs the v2 index
+    /// repair. ⚠ A repair error (a failed read or append) makes `tick()` return
+    /// `Err` **although seal/merge/reclaim already ran**, so callers see an error
+    /// for a tick that did most of its work, and `POST /api/catalog/tick` answers
+    /// with the error instead of the counts. The repair watermark does not advance
+    /// on error, so the next tick retries it (the repair is idempotent).
     ///
     /// # The two lifecycle calls this deliberately does NOT make
     ///
@@ -1597,10 +2519,18 @@ impl CatalogStore {
         // again, one level up from the lifecycle calls this function drives.
         crate::metrics::record_tick(sealed, merged, reclaimed);
 
+        // PR 12: after seal/merge/reclaim, re-derive missing v2 index rows. Not
+        // recorded in the tick metrics (their closed outcome set is unchanged).
+        // ⚠ A repair error makes `tick()` return `Err` although seal/merge/reclaim
+        // above already ran (and were recorded); the next tick retries the repair.
+        let (repaired, repair_pending) = self.repair_index_rows()?;
+
         Ok(Ticked {
             sealed,
             merged,
             reclaimed,
+            repaired,
+            repair_pending,
         })
     }
 
@@ -2110,6 +3040,395 @@ mod tests {
             s.revision("a/d", 1).unwrap().unwrap().lifecycle,
             Lifecycle::Published
         );
+    }
+
+    // --- PR 12: publish rows, crash between rows, tick() repair ---------------
+
+    const BODY_A: &str = "kind: Playbook\nname: a\n";
+    const BODY_B: &str = "kind: Playbook\nname: b\n";
+
+    fn req(path: &str, body: &str, semver: Option<&str>) -> PublishRequest {
+        let r = PublishRequest::new(
+            "playbook",
+            path,
+            body,
+            catalog_model::lifecycle::MEDIA_TYPE_PLAYBOOK,
+            "token:publish",
+        )
+        .expect("digestable");
+        match semver {
+            Some(v) => r.with_semver(semver::Version::parse(v).unwrap()),
+            None => r,
+        }
+    }
+
+    fn open_gate(root: &std::path::Path, on: bool) -> CatalogStore {
+        CatalogStore::open(&StoreConfig::new(root).with_v2_writes(on)).expect("open")
+    }
+
+    /// Simulate a crash after the first `keep` rows of a publish: write exactly what
+    /// `publish` would (same plan, same row builder), but stop early.
+    fn crash_publish(s: &mut CatalogStore, r: PublishRequest, keep: usize) -> u32 {
+        let (actor, digest, sha) = CatalogStore::validate_publish(&r, "a publish").unwrap();
+        let mut e = Entity {
+            resource_type: r.resource_type,
+            path: r.path,
+            version: 0,
+            entity_id: r.entity_id,
+            content: Some(r.content),
+            content_sha256: sha,
+            archived_at: None,
+            meta: Some(r.meta),
+        };
+        let ops = s.entities.read_index_after(&e.path, 0).unwrap();
+        let PublishPlan::Append { revision } =
+            CatalogStore::plan_publish(&e, &digest, &ops, None).unwrap()
+        else {
+            panic!("expected an append")
+        };
+        e.version = revision;
+        for op in CatalogStore::publish_rows(e, &actor).into_iter().take(keep) {
+            s.append_entity(op).unwrap();
+        }
+        revision
+    }
+
+    #[test]
+    fn publish_writes_forward_first_then_type_digest_semver_rows_with_the_envelope_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open_gate(dir.path(), true);
+        let p = s.publish(req("n/p", BODY_A, Some("1.0.0+b1"))).unwrap();
+        assert_eq!((p.revision, p.deduplicated), (1, false));
+        let fwd = s.entities.read_index_after("n/p", 0).unwrap();
+        assert_eq!(fwd.len(), 1);
+        assert_eq!(fwd[0].op_seq, p.op_seq);
+        assert_eq!(fwd[0].actor.as_deref(), Some("token:publish"));
+        let digest = canonical_digest(BODY_A).unwrap();
+        let semver = semver::Version::parse("1.0.0").unwrap();
+        for key in [
+            crate::datasets::type_key("playbook"),
+            digest_key(&digest),
+            semver_key("n/p", &semver),
+        ] {
+            let rows = s.entities.read_index_after(&key, 0).unwrap();
+            assert_eq!(rows.len(), 1, "{key:?}");
+            assert!(rows[0].op_seq > p.op_seq, "forward row first");
+            assert_eq!(rows[0].actor.as_deref(), Some("token:publish"));
+            assert!(rows[0].is_v2());
+        }
+        let d = s
+            .entities
+            .read_index_after(&digest_key(&digest), 0)
+            .unwrap();
+        assert_eq!(
+            d[0],
+            revision_index_op(digest_key(&digest), "n/p", 1, "token:publish").with_seq(d[0].op_seq)
+        );
+        // None of them reaches a path-keyed v1/v2 fold.
+        assert_eq!(s.versions("n/p").unwrap().len(), 1);
+        assert_eq!(s.revisions("n/p").unwrap().len(), 1);
+        assert_eq!(s.resources_of_type("playbook").unwrap(), vec!["n/p"]);
+    }
+
+    trait WithSeq {
+        fn with_seq(self, seq: u64) -> Self;
+    }
+    impl WithSeq for EntityOp {
+        fn with_seq(mut self, seq: u64) -> Self {
+            self.op_seq = seq;
+            self
+        }
+    }
+
+    #[test]
+    fn a_crash_after_the_forward_row_is_repaired_by_tick_and_never_duplicates_a_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open_gate(dir.path(), true);
+        let rev = crash_publish(&mut s, req("c/p", BODY_A, Some("2.0.0")), 1);
+        assert_eq!(rev, 1);
+        let digest = canonical_digest(BODY_A).unwrap();
+        let v2 = semver::Version::parse("2.0.0").unwrap();
+        assert_eq!(s.paths_with_digest(&digest).unwrap(), vec![]);
+        assert_eq!(s.revision_by_semver("c/p", &v2).unwrap(), None);
+        assert!(s.resources_of_type("playbook").unwrap().is_empty());
+
+        // Before repair: a replay dedups from the forward row, appending nothing…
+        let before = s.entities.global_sequence();
+        let replay = s.publish(req("c/p", BODY_A, Some("2.0.0"))).unwrap();
+        assert_eq!((replay.revision, replay.deduplicated), (1, true));
+        assert_eq!(s.entities.global_sequence(), before);
+        // …and the same semver with different content is still refused.
+        let err = s.publish(req("c/p", BODY_B, Some("2.0.0"))).unwrap_err();
+        assert!(matches!(err, CatalogError::AlreadyExists(_)), "{err}");
+        assert_eq!(s.entities.global_sequence(), before);
+
+        let t = s.tick().unwrap();
+        assert_eq!(
+            (t.repaired, t.repair_pending),
+            (3, 0),
+            "type + digest + semver"
+        );
+        assert_eq!(
+            s.paths_with_digest(&digest).unwrap(),
+            vec![("c/p".to_string(), 1)]
+        );
+        assert_eq!(s.revision_by_semver("c/p", &v2).unwrap(), Some(1));
+        assert_eq!(s.resources_of_type("playbook").unwrap(), vec!["c/p"]);
+        let rows = s
+            .entities
+            .read_index_after(&digest_key(&digest), 0)
+            .unwrap();
+        assert_eq!(rows[0].actor.as_deref(), Some(REPAIR_ACTOR));
+
+        let seq = s.entities.global_sequence();
+        let t = s.tick().unwrap();
+        assert_eq!((t.repaired, t.repair_pending), (0, 0));
+        assert_eq!(
+            s.entities.global_sequence(),
+            seq,
+            "second tick appends nothing"
+        );
+
+        // Reopen: the watermark resets, the full rescan still finds nothing missing.
+        drop(s);
+        let mut s = open_gate(dir.path(), true);
+        assert_eq!(s.tick().unwrap().repaired, 0);
+        assert_eq!(s.entities.global_sequence(), seq);
+        assert_eq!(s.revisions("c/p").unwrap().len(), 1);
+    }
+
+    /// **P2, PR 12 review: repair across shards.** With `shard_count` 8 the c1
+    /// log is split into 8 partitions; the repair's `0..shard_count` scan plus the
+    /// single global watermark must still find every crashed forward row, also on
+    /// an incremental tick, and reopening with the same shard count is stable.
+    #[test]
+    fn tick_repairs_crashed_publishes_spread_across_eight_shards_incrementally() {
+        const SHARDS: u32 = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let open8 = || {
+            let mut cfg = StoreConfig::new(dir.path()).with_v2_writes(true);
+            cfg.shard_count = SHARDS;
+            CatalogStore::open(&cfg).expect("open")
+        };
+        let mut s = open8();
+        assert_eq!(s.entities.shard_count(), SHARDS);
+        let body = |i: usize| format!("kind: Playbook\nname: m{i}\n");
+        let path = |i: usize| format!("m/p{i}");
+        // The store's own routing: a forward row lives in the shard of its path.
+        let shard_of = |p: &str| <EntityDataset as Dataset>::read_partition(p, SHARDS);
+        let distinct = |r: std::ops::Range<usize>| {
+            r.map(|i| shard_of(&path(i)))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        };
+        assert!(distinct(0..6) >= 3, "batch 1 must span several shards");
+        assert!(distinct(6..12) >= 3, "batch 2 must span several shards");
+        assert!(distinct(0..12) >= 5, "both batches must span most shards");
+
+        let check = |s: &CatalogStore, i: usize, revision: u32, sv: &str| {
+            let d = canonical_digest(&body(i)).unwrap();
+            assert!(
+                s.paths_with_digest(&d)
+                    .unwrap()
+                    .contains(&(path(i), revision)),
+                "digest row of {} @ {revision}",
+                path(i)
+            );
+            let v = semver::Version::parse(sv).unwrap();
+            assert_eq!(
+                s.revision_by_semver(&path(i), &v).unwrap(),
+                Some(revision),
+                "semver row of {}",
+                path(i)
+            );
+        };
+
+        // Batch 1: six paths crash right after their forward row (type + digest +
+        // semver rows missing: 3 each).
+        for i in 0..6 {
+            assert_eq!(
+                crash_publish(&mut s, req(&path(i), &body(i), Some("1.0.0")), 1),
+                1
+            );
+        }
+        assert!(s.resources_of_type("playbook").unwrap().is_empty());
+        let t = s.tick().unwrap();
+        assert_eq!((t.repaired, t.repair_pending), (18, 0));
+        for i in 0..6 {
+            check(&s, i, 1, "1.0.0");
+        }
+
+        // Batch 2 (incremental: the watermark moved): six more paths crash after
+        // the forward row, and a second revision of an existing path crashes
+        // after its type row (digest + semver missing: 2).
+        for i in 6..12 {
+            assert_eq!(
+                crash_publish(&mut s, req(&path(i), &body(i), Some("1.0.0")), 1),
+                1
+            );
+        }
+        assert_eq!(
+            crash_publish(&mut s, req(&path(0), &body(12), Some("2.0.0")), 2),
+            2
+        );
+        let t = s.tick().unwrap();
+        assert_eq!((t.repaired, t.repair_pending), (18 + 2, 0));
+        for i in 0..12 {
+            check(&s, i, 1, "1.0.0");
+        }
+        let d12 = canonical_digest(&body(12)).unwrap();
+        assert_eq!(s.paths_with_digest(&d12).unwrap(), vec![(path(0), 2)]);
+        assert_eq!(
+            s.revision_by_semver(&path(0), &semver::Version::parse("2.0.0").unwrap())
+                .unwrap(),
+            Some(2)
+        );
+        let all: Vec<String> = {
+            let mut v: Vec<String> = (0..12).map(path).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(s.resources_of_type("playbook").unwrap(), all);
+
+        // Idempotent: a second tick appends nothing.
+        let seq = s.entities.global_sequence();
+        assert_eq!(s.tick().unwrap().repaired, 0);
+        assert_eq!(
+            s.entities.global_sequence(),
+            seq,
+            "second tick appends nothing"
+        );
+
+        // Reopen with the same shard count: the full rescan finds nothing missing.
+        drop(s);
+        let mut s = open8();
+        let t = s.tick().unwrap();
+        assert_eq!((t.repaired, t.repair_pending), (0, 0));
+        assert_eq!(s.entities.global_sequence(), seq);
+        for i in 0..12 {
+            check(&s, i, 1, "1.0.0");
+        }
+        assert_eq!(s.resources_of_type("playbook").unwrap(), all);
+    }
+
+    #[test]
+    fn a_crash_before_the_semver_row_repairs_only_that_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open_gate(dir.path(), true);
+        crash_publish(&mut s, req("c/q", BODY_A, Some("1.2.3")), 3);
+        let t = s.tick().unwrap();
+        assert_eq!(t.repaired, 1);
+        let v = semver::Version::parse("1.2.3").unwrap();
+        assert_eq!(s.revision_by_semver("c/q", &v).unwrap(), Some(1));
+        assert_eq!(s.tick().unwrap().repaired, 0);
+    }
+
+    #[test]
+    fn an_archived_path_crashed_before_its_type_row_is_not_resurrected_by_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open_gate(dir.path(), true);
+        crash_publish(&mut s, req("c/arch", BODY_A, None), 1);
+        // archive writes a tombstone type row (refresh): repair must not touch it.
+        s.archive("c/arch", 1, 5).unwrap();
+        let t = s.tick().unwrap();
+        assert_eq!(t.repaired, 1, "digest row only");
+        assert!(s.resources_of_type("playbook").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_all_archived_path_whose_next_publish_crashed_gets_its_tombstone_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open_gate(dir.path(), true);
+        s.publish(req("c/back", BODY_A, None)).unwrap();
+        s.archive("c/back", 1, 5).unwrap();
+        assert!(s.resources_of_type("playbook").unwrap().is_empty());
+        assert_eq!(s.tick().unwrap().repaired, 0, "tombstone agrees with state");
+        // New content after every revision is archived; crash after the forward row.
+        let rev = crash_publish(&mut s, req("c/back", BODY_B, None), 1);
+        assert_eq!(rev, 2);
+        assert!(s.resources_of_type("playbook").unwrap().is_empty());
+        let t = s.tick().unwrap();
+        assert_eq!(t.repaired, 2, "type (live) + digest");
+        assert_eq!(s.resources_of_type("playbook").unwrap(), vec!["c/back"]);
+        assert_eq!(s.tick().unwrap().repaired, 0);
+    }
+
+    #[test]
+    fn the_incremental_tick_repairs_a_crash_after_an_earlier_tick_without_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open_gate(dir.path(), true);
+        s.publish(req("c/inc", BODY_A, None)).unwrap();
+        assert_eq!(s.tick().unwrap().repaired, 0);
+        let rev = crash_publish(&mut s, req("c/inc", BODY_B, Some("1.0.0")), 1);
+        assert_eq!(rev, 2);
+        let t = s.tick().unwrap();
+        assert_eq!((t.repaired, t.repair_pending), (2, 0), "digest + semver");
+        let digest = canonical_digest(BODY_B).unwrap();
+        assert_eq!(
+            s.paths_with_digest(&digest).unwrap(),
+            vec![("c/inc".to_string(), 2)]
+        );
+        let v = semver::Version::parse("1.0.0").unwrap();
+        assert_eq!(s.revision_by_semver("c/inc", &v).unwrap(), Some(2));
+        assert_eq!(s.tick().unwrap().repaired, 0);
+    }
+
+    #[test]
+    fn with_the_gate_off_tick_appends_nothing_and_reports_the_pending_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut s = open_gate(dir.path(), true);
+            crash_publish(&mut s, req("c/off", BODY_A, Some("1.0.0")), 1);
+            s.publish(req("c/healthy", BODY_B, None)).unwrap();
+        }
+        let mut s = open_gate(dir.path(), false);
+        let seq = s.entities.global_sequence();
+        for _ in 0..2 {
+            let t = s.tick().unwrap();
+            assert_eq!((t.repaired, t.repair_pending), (0, 3));
+            assert_eq!(
+                s.entities.global_sequence(),
+                seq,
+                "nothing written gate off"
+            );
+        }
+        // A healthy gate-off store (no pending rows) also writes nothing.
+        drop(s);
+        let mut s = open_gate(dir.path(), true);
+        assert_eq!(s.tick().unwrap().repaired, 3);
+        drop(s);
+        let mut s = open_gate(dir.path(), false);
+        let seq = s.entities.global_sequence();
+        assert_eq!(s.tick().unwrap().repair_pending, 0);
+        assert_eq!(s.entities.global_sequence(), seq);
+    }
+
+    #[test]
+    fn a_raw_meta_registration_and_v1_rows_are_never_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open_gate(dir.path(), true);
+        let mut e = v1_entity("raw/meta", 1);
+        e.meta = Some(catalog_model::VersionMeta::new(
+            Digest::sha256(b"x"),
+            catalog_model::lifecycle::MEDIA_TYPE_PLAYBOOK,
+        ));
+        s.register(e).unwrap();
+        s.register(v1_entity("raw/v1", 1)).unwrap();
+        let seq = s.entities.global_sequence();
+        assert_eq!(s.tick().unwrap().repaired, 0);
+        assert_eq!(s.entities.global_sequence(), seq);
+    }
+
+    #[test]
+    fn a_revision_index_row_without_an_actor_is_refused_whatever_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        for on in [true, false] {
+            let mut s = open_gate(&dir.path().join(on.to_string()), on);
+            let mut op = revision_index_op(digest_key(&Digest::sha256(b"x")), "a/b", 1, "t");
+            op.actor = None;
+            assert!(s.append_entity(op).is_err());
+            assert_eq!(s.entities.global_sequence(), 0);
+        }
     }
 
     /// An explicit override wins over the environment, whatever it holds.

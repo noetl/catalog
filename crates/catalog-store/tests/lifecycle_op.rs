@@ -219,9 +219,14 @@ fn yanked_is_terminal_and_self_transitions_are_refused() {
         let e = transition(&mut s, "t/y", 1, to.clone()).expect_err("terminal");
         assert!(e.to_string().contains("yanked is terminal"), "{to}: {e}");
     }
-    // Neither archive nor restore un-yanks it.
+    // Neither archive nor restore un-yanks it. (Changed in PR 12: restore of a
+    // yanked revision is now refused outright, design §2.3, instead of appending a
+    // `Restored` op that left the yank in place.)
     s.archive("t/y", 1, AT).expect("archive");
-    s.restore("t/y", 1).expect("restore");
+    let e = s
+        .restore("t/y", 1)
+        .expect_err("PR 12: restore of a yank is refused");
+    assert!(matches!(e, CatalogError::InvalidState(_)), "{e}");
     assert_eq!(lifecycle_of(&s, "t/y", 1), y);
 }
 
@@ -337,13 +342,15 @@ fn archived_revisions_change_lifecycle_and_archive_restore_keep_it() {
     assert!(v.archived);
     assert_eq!(v.lifecycle, y, "never shown as anything but its lifecycle");
 
-    s.restore("t/ar", 1).expect("restore");
+    // Changed in PR 12 (design §2.3): restoring a yanked revision is refused, so it
+    // stays archived and yanked (PR 11 appended the `Restored` op and kept the yank).
+    let e = s
+        .restore("t/ar", 1)
+        .expect_err("PR 12 refuses restore of a yank");
+    assert!(matches!(e, CatalogError::InvalidState(_)), "{e}");
     let v = s.revision("t/ar", 1).unwrap().unwrap();
-    assert!(!v.archived && v.archived_at.is_none());
-    assert_eq!(
-        v.lifecycle, y,
-        "restore keeps the yank (PR 12 will refuse it)"
-    );
+    assert!(v.archived && v.archived_at == Some(AT + 5));
+    assert_eq!(v.lifecycle, y, "the yank is kept");
 
     // An archived, never-transitioned revision is archived + Published, not Yanked.
     s.archive("t/ar", 2, AT + 6).expect("archive v2");

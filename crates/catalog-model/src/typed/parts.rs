@@ -61,19 +61,24 @@ pub(crate) fn invalid<T>(
 /// PR 11 added the persisted homes — `Entity.meta` and the c1 op
 /// `EntityOpKind::Lifecycle`, folded at read time by
 /// [`crate::revision::RevisionView`] — but deliberately kept this shape: the
-/// facades build `entity` with `meta: None`, and moving `Parts::meta` into
-/// `Entity.meta` on publish (and writing an initial lifecycle op) is PR 12's
-/// `publish()`. Until then a store write of `entity` drops `Parts::meta` and
-/// `Parts::lifecycle`.
+/// facades build `entity` with `meta: None`. The store's PR 12 `publish()` /
+/// `import()` take a [`crate::PublishRequest`] (resource type, path, content,
+/// `meta`) and write `meta` into the entity they append; a caller builds that
+/// request from `Parts`. A plain store `register` of `entity` still drops
+/// `Parts::meta` and `Parts::lifecycle`. **No initial lifecycle is recorded:**
+/// every published revision starts `Published` (the §3.5 upcast); a `Draft` start
+/// is deferred (see `catalog_store::CatalogStore::publish`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parts {
     pub entity: Entity,
     pub attributes: Vec<Attribute>,
     pub relations: Vec<Relation>,
-    /// Persisted as `Entity.meta` by PR 12's publish; not copied into `entity` here.
+    /// Persisted as `Entity.meta` by the store's `publish()`/`import()` (PR 12); not
+    /// copied into `entity` here.
     pub meta: Option<VersionMeta>,
-    /// The persisted form is the fold of `EntityOpKind::Lifecycle` ops (PR 11);
-    /// PR 12's publish decides how a facade's initial lifecycle is recorded.
+    /// The persisted form is the fold of `EntityOpKind::Lifecycle` ops (PR 11).
+    /// PR 12's publish records no initial lifecycle (every revision starts
+    /// `Published`); a `Draft` start is deferred.
     pub lifecycle: Option<Lifecycle>,
 }
 
@@ -83,7 +88,9 @@ pub fn content_sha256(content: &str) -> String {
     Digest::sha256(content.as_bytes()).hex().to_string()
 }
 
-/// An entity for a facade. `entity_id` is 0: ids are allocated by the store.
+/// An entity for a facade. `entity_id` is 0: the facade has no id of its own, and
+/// the store persists `entity_id` as given (it allocates revisions, never ids), so a
+/// caller that needs a real id sets it before writing.
 pub(crate) fn new_entity(
     resource_type: &str,
     path: &CatalogPath,
@@ -98,7 +105,7 @@ pub(crate) fn new_entity(
         content_sha256: content_sha256(&content),
         content: Some(content),
         archived_at: None,
-        // `Parts::meta` rides next to the entity until PR 12's publish (see `Parts`).
+        // `Parts::meta` rides next to the entity; the store's publish writes it (see `Parts`).
         meta: None,
     }
 }

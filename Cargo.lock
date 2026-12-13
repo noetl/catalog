@@ -218,6 +218,7 @@ dependencies = [
  "ehdb-core",
  "ehdb-l0",
  "prometheus",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
