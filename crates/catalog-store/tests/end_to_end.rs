@@ -28,6 +28,7 @@ fn entity(path: &str) -> Entity {
         content: None,
         content_sha256: "e".repeat(64),
         archived_at: None,
+        meta: None,
     }
 }
 
@@ -212,6 +213,7 @@ fn subscription_entity(path: &str) -> Entity {
         content: None,
         content_sha256: "s".repeat(64),
         archived_at: None,
+        meta: None,
     }
 }
 

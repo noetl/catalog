@@ -8,7 +8,8 @@ use crate::datasets::{
 };
 use crate::fold_latest_by;
 use catalog_model::{
-    Attribute, CatalogError, CatalogRepository, Entity, EntityRef, Relation, ResourceType,
+    Attribute, CatalogError, CatalogRepository, Entity, EntityRef, Lifecycle, Relation,
+    ResourceType, RevisionView,
 };
 use ehdb_l0::{Dataset, FlushPolicy, L0Config, L0Engine, LocalFsSubstrate};
 
@@ -49,6 +50,15 @@ pub const SEAL_MAX_AGE: Duration = Duration::from_secs(5);
 /// the reader ships first (PR 6 / release N) and the default flips only in the
 /// writer release (§3.5, ADR-4).
 pub const V2_WRITES_ENV: &str = "CATALOG_V2_WRITES";
+
+/// The longest `actor` a lifecycle op accepts, in bytes (after trimming).
+///
+/// `actor` is an audit label (`X-NoETL-Actor`, default `token:<scope>`, §6), not a
+/// document; bounding it keeps one op from carrying an arbitrarily large header.
+pub const MAX_ACTOR_BYTES: usize = 256;
+
+/// The longest lifecycle-op `reason` accepted, in bytes.
+pub const MAX_LIFECYCLE_REASON_BYTES: usize = 1024;
 
 /// Whether a value of [`V2_WRITES_ENV`] enables v2 writes. `None` is "unset".
 ///
@@ -176,6 +186,17 @@ pub(crate) fn from_ehdb(e: ehdb_core::EhdbError) -> CatalogError {
     }
 }
 
+/// The one rendering of a v2-gate refusal, shared by the c1, c2 and c3 gates so the
+/// three cannot drift. `InvalidIdentifier`, so `catalog-api` answers 400 (PR 6).
+fn v2_write_refused(what: &str) -> CatalogError {
+    CatalogError::InvalidIdentifier(format!(
+        "v2 write refused: {what} is a v2 record that v1.0.x readers cannot read; \
+         v2 writes are off ({V2_WRITES_ENV} is not \"on\"). Enable them only after \
+         every binary sharing this store root is a v2 reader \
+         (design/unified-catalog.md §3.5)"
+    ))
+}
+
 impl CatalogStore {
     /// Open all four datasets under one root.
     pub fn open(cfg: &StoreConfig) -> Result<Self> {
@@ -229,12 +250,7 @@ impl CatalogStore {
             }
             _ => "an op envelope `actor`".to_string(),
         };
-        Err(CatalogError::InvalidIdentifier(format!(
-            "v2 write refused: {what} is a v2 record that v1.0.x readers cannot read; \
-             v2 writes are off ({V2_WRITES_ENV} is not \"on\"). Enable them only after \
-             every binary sharing this store root is a v2 reader \
-             (design/unified-catalog.md §3.5)"
-        )))
+        Err(v2_write_refused(&what))
     }
 
     /// The one place a c2 record is appended. Every relation write goes through it,
@@ -242,6 +258,87 @@ impl CatalogStore {
     fn append_relation(&mut self, op: RelationOp) -> Result<u64> {
         self.check_v2_relation_write(&op)?;
         self.relations.append_writer_assigned(op).map_err(from_ehdb)
+    }
+
+    /// **The c1 v2 write gate** (§3.5, PR 11): the PR 6 rule extended to entity ops.
+    /// Refuses, unless v2 writes are on, any op a v1.0.x reader cannot read
+    /// ([`EntityOp::is_v2`]): a `Lifecycle` op, a `Registered` entity carrying
+    /// `meta`, or any envelope `actor`. Same error and status as the c2 gate.
+    fn check_v2_entity_write(&self, op: &EntityOp) -> Result<()> {
+        if self.v2_writes || !op.is_v2() {
+            return Ok(());
+        }
+        let what = match &op.op {
+            EntityOpKind::Lifecycle { .. } => "a lifecycle op",
+            EntityOpKind::Registered(e) if e.is_v2() => "`Entity.meta` on a registration",
+            // Only the envelope is left: a v1 payload with `actor: Some`.
+            EntityOpKind::Registered(_)
+            | EntityOpKind::Archived { .. }
+            | EntityOpKind::Restored
+            | EntityOpKind::TypeIndex { .. } => "an op envelope `actor`",
+        };
+        Err(v2_write_refused(what))
+    }
+
+    /// **The one place a c1 record is appended.** Every entity write — registration
+    /// forward rows, type-index rows, archive, restore and lifecycle ops — goes
+    /// through it, so the v2 gate cannot be bypassed by a new write path.
+    ///
+    /// ⚠ A logical write that appends several c1/c3/c2 rows must still check the gate
+    /// **before its first row** (see [`Self::register`]); this choke point is the
+    /// backstop that guarantees no v2 record is ever written with the gate off.
+    fn append_entity(&mut self, op: EntityOp) -> Result<u64> {
+        // §2.1: actor in exactly one place — refused whatever the gate says, since
+        // such a record would not deserialize back.
+        op.check_actor_placement()
+            .map_err(|e| CatalogError::InvalidIdentifier(format!("{:?}: {e}", op.path)))?;
+        self.check_v2_entity_write(&op)?;
+        self.entities.append_writer_assigned(op).map_err(from_ehdb)
+    }
+
+    /// **The c3 v2 write gate** (§3.5, PR 11). `AttributeOpKind` has no v2 variant,
+    /// so only an envelope `actor` makes a c3 record v2.
+    fn check_v2_attribute_write(&self, op: &AttributeOp) -> Result<()> {
+        if self.v2_writes || !op.is_v2() {
+            return Ok(());
+        }
+        Err(v2_write_refused("an op envelope `actor`"))
+    }
+
+    /// **The one place a c3 record is appended** (forward `Set`/`Unset` rows and
+    /// reverse-index rows), so the v2 gate cannot be bypassed by a new write path.
+    fn append_attribute(&mut self, op: AttributeOp) -> Result<u64> {
+        self.check_v2_attribute_write(&op)?;
+        self.attributes
+            .append_writer_assigned(op)
+            .map_err(from_ehdb)
+    }
+
+    /// The registration half of the v2 gate, run **before any row of a
+    /// registration is appended and before the PR 9 / PR 10 checks**, so a
+    /// meta-carrying entity is refused with the gate off even when it would
+    /// otherwise be a same-hash no-op, and nothing at all is written.
+    ///
+    /// With the gate on, `meta` must pass [`catalog_model::VersionMeta::validate`]
+    /// (its fields are public, so an invalid one can be built without serde); an
+    /// invalid one is refused as `invalid identifier:` and nothing is appended.
+    ///
+    /// ⚠ **Not checked here (PR 12):** that `meta.canonical_digest` matches the
+    /// content, semver uniqueness, and the `\u{1}digest`/`\u{1}semver` rows. A
+    /// registration with `meta` is stored as given; no revision is allocated.
+    fn check_registration_meta(&self, entity: &Entity) -> Result<()> {
+        let Some(meta) = &entity.meta else {
+            return Ok(());
+        };
+        if !self.v2_writes {
+            return Err(v2_write_refused("`Entity.meta` on a registration"));
+        }
+        meta.validate().map_err(|e| {
+            CatalogError::InvalidIdentifier(format!(
+                "{:?} version {}: {e}",
+                entity.path, entity.version
+            ))
+        })
     }
 
     // --- writes -------------------------------------------------------------
@@ -282,9 +379,21 @@ impl CatalogStore {
     /// under a *different* type is refused, not a no-op. See [`Self::check_single_type`]
     /// for what "recorded" means (every `Registered` op ever written for the path —
     /// archiving every version never frees it).
+    ///
+    /// # `Entity.meta` (PR 11)
+    ///
+    /// An entity carrying `meta` is a v2 record: refused with `invalid identifier:
+    /// v2 write refused: …` unless v2 writes are on, **before** the type and
+    /// immutability checks and before any append (see
+    /// [`Self::check_registration_meta`]). With the gate on it is validated and
+    /// stored as given. **ASSUMPTION:** the PR 9 identity stays `content_sha256`, so
+    /// a same-hash replay whose `meta` differs from the recorded one is the same
+    /// silent no-op as any other same-hash replay — the recorded entity (and its
+    /// `meta`, or lack of one) wins and the original `op_seq` is returned.
     pub fn register(&mut self, entity: Entity) -> Result<u64> {
         assert_forward_path_is_not_a_synthetic_key(&entity.path)
             .map_err(CatalogError::InvalidIdentifier)?;
+        self.check_registration_meta(&entity)?;
         if let Some(original) = self.check_registration(&entity)? {
             return Ok(original);
         }
@@ -333,7 +442,12 @@ impl CatalogStore {
             .iter()
             .filter_map(|o| match &o.op {
                 EntityOpKind::Registered(e) => Some(e.resource_type.to_lowercase()),
-                _ => None,
+                // Not registrations: none of them records a type, so none (a yank
+                // included) can add or free one.
+                EntityOpKind::Archived { .. }
+                | EntityOpKind::Restored
+                | EntityOpKind::Lifecycle { .. }
+                | EntityOpKind::TypeIndex { .. } => None,
             })
             .collect();
         let requested = entity.resource_type.to_lowercase();
@@ -360,7 +474,8 @@ impl CatalogStore {
     /// * **Archived versions count.** An `Archived` op does not erase the record; the
     ///   version is still resolvable by `entity_id` and its content is still the
     ///   content of `path@version`. So archive never frees a `(path, version)`.
-    /// * Type-index rows are excluded (they carry `version: 0`).
+    /// * Type-index rows are excluded (they carry `version: 0`), and so are lifecycle
+    ///   ops (PR 11): a yank never frees a `(path, version)`.
     /// * Pre-PR-9 stores may hold several `Registered` ops for one version (the old
     ///   overwrite). The **latest** is what `latest()`/`versions()` serve, so it is the
     ///   record compared against and its sequence is the one a no-op returns.
@@ -412,13 +527,12 @@ impl CatalogStore {
             path: entity.path.clone(),
             version: entity.version,
             op: EntityOpKind::Registered(Box::new(entity)),
+            // v1 writes never carry an envelope actor (§2.1).
+            actor: None,
         };
         // Forward first, for the same reason as the c3 reverse row: a crash between
         // the two leaves the forward answer complete and the listing short by one.
-        let forward_seq = self
-            .entities
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)?;
+        let forward_seq = self.append_entity(op)?;
         self.write_type_index(&path_for_index, &type_name, true)?;
         Ok(forward_seq)
     }
@@ -439,8 +553,9 @@ impl CatalogStore {
                 path: path.to_string(),
                 live,
             },
+            actor: None,
         };
-        self.entities.append_writer_assigned(op).map_err(from_ehdb)
+        self.append_entity(op)
     }
 
     /// **List every live resource of one type.**
@@ -455,9 +570,15 @@ impl CatalogStore {
     pub fn resources_of_type(&self, resource_type: &str) -> Result<Vec<String>> {
         let key = crate::datasets::type_key(resource_type);
         let ops = self.entities.read_index_after(&key, 0).map_err(from_ehdb)?;
+        // Only type-index rows live under a type key (every other op, a lifecycle op
+        // included, is indexed by its path); the other arms are listed explicitly so
+        // a new variant has to be considered here.
         let folded = fold_latest_by(ops, |o| match &o.op {
             EntityOpKind::TypeIndex { path, .. } => path.clone(),
-            _ => o.path.clone(),
+            EntityOpKind::Registered(_)
+            | EntityOpKind::Archived { .. }
+            | EntityOpKind::Restored
+            | EntityOpKind::Lifecycle { .. } => o.path.clone(),
         });
         let mut out: Vec<String> = folded
             .into_values()
@@ -465,13 +586,22 @@ impl CatalogStore {
                 EntityOpKind::TypeIndex {
                     path, live: true, ..
                 } => Some(path),
-                _ => None,
+                EntityOpKind::TypeIndex { live: false, .. }
+                | EntityOpKind::Registered(_)
+                | EntityOpKind::Archived { .. }
+                | EntityOpKind::Restored
+                | EntityOpKind::Lifecycle { .. } => None,
             })
             .collect();
         out.sort();
         Ok(out)
     }
 
+    /// Soft-delete one version (the legacy v1 archive).
+    ///
+    /// ⚠ Archive is **not** a lifecycle state (§2.3): it appends an `Archived` op and
+    /// never touches the revision's lifecycle, which [`Self::revisions`] keeps
+    /// showing next to the distinct `archived` flag.
     pub fn archive(&mut self, path: &str, version: u32, at: i64) -> Result<u64> {
         let op = EntityOp {
             // Assigned by the engine in `append_writer_assigned`; see
@@ -480,15 +610,21 @@ impl CatalogStore {
             path: path.to_string(),
             version,
             op: EntityOpKind::Archived { at },
+            actor: None,
         };
-        let forward_seq = self
-            .entities
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)?;
+        let forward_seq = self.append_entity(op)?;
         self.refresh_type_index(path)?;
         Ok(forward_seq)
     }
 
+    /// Undo a legacy archive of one version.
+    ///
+    /// ⚠ Restore clears only the `archived` flag; it never resets or reverses the
+    /// revision's lifecycle (a yanked revision stays yanked).
+    ///
+    /// TODO(PR 12, design §2.3 / §7 row 12): refuse `Restored` on a revision whose
+    /// latest lifecycle op is `Yanked`. Not done in PR 11 (reader release), which
+    /// keeps the v1 restore route's behaviour unchanged.
     pub fn restore(&mut self, path: &str, version: u32) -> Result<u64> {
         let op = EntityOp {
             // Assigned by the engine in `append_writer_assigned`; see
@@ -497,13 +633,132 @@ impl CatalogStore {
             path: path.to_string(),
             version,
             op: EntityOpKind::Restored,
+            actor: None,
         };
-        let forward_seq = self
-            .entities
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)?;
+        let forward_seq = self.append_entity(op)?;
         self.refresh_type_index(path)?;
         Ok(forward_seq)
+    }
+
+    /// **Append a lifecycle transition for one revision** (design/unified-catalog.md
+    /// §2.3, §3.2 `catalog.version.lifecycle_changed`, §3.4 "lifecycle"; roadmap
+    /// PR 11). Returns the new op's sequence.
+    ///
+    /// Checked in this order, under the single writer, before anything is appended
+    /// (a refusal appends nothing):
+    ///
+    /// 1. **The v2 gate.** A lifecycle op is v2-only; with v2 writes off it is
+    ///    refused with `invalid identifier: v2 write refused: a lifecycle op …`
+    ///    (HTTP 400 class), whatever else is wrong with the request.
+    /// 2. `path` is not a synthetic key; `actor`, trimmed, is non-empty, at most
+    ///    [`MAX_ACTOR_BYTES`] and free of control characters (it is stored trimmed);
+    ///    `reason`, when given, is not blank and at most
+    ///    [`MAX_LIFECYCLE_REASON_BYTES`]; `at` is not negative; `to` is a valid value
+    ///    (a yank needs a reason). Each is `invalid identifier:`.
+    /// 3. **The revision exists**: some `Registered` op was written for
+    ///    `(path, version)`, archived or not. Otherwise `not found:`.
+    /// 4. **Only legal transitions** ([`Lifecycle::transition`]): the current state
+    ///    is the fold of the revision's lifecycle ops (latest wins), `Published` when
+    ///    there is none (the §3.5 upcast). Self-transitions are refused and `Yanked`
+    ///    is terminal. A refusal is [`CatalogError::InvalidState`] (`invalid state:
+    ///    lifecycle transition refused …`). ⚠ `catalog-api`'s `store_err` maps that
+    ///    prefix to **500** today; this PR adds no route, and the PR 20 lifecycle
+    ///    route must map it to 409.
+    ///
+    /// The op is `Lifecycle { to, at, reason, actor }` with the actor **inline** and
+    /// the envelope `actor` absent (§2.1). `at` is supplied by the caller, exactly as
+    /// for [`Self::archive`]: the store has no clock of its own (`catalog-api` stamps
+    /// both from `SystemTime::now()` in epoch micros).
+    ///
+    /// **ASSUMPTION:** an **archived** revision may change lifecycle. Archive and
+    /// lifecycle are independent axes (§2.3: `archived` is shown *next to* the
+    /// lifecycle), so a yank of an archived revision is recorded, and it stays
+    /// yanked if the revision is later restored.
+    ///
+    /// **ASSUMPTION:** v1 reads (`versions`, `latest`, `resources_of_type`, the v1
+    /// HTTP routes) are **unchanged** by lifecycle ops in this release — a yanked or
+    /// deprecated revision still appears in them. Lifecycle-aware selection (`Latest`
+    /// skips `Draft`/`Yanked`, archived revisions unresolvable) is PR 19's resolve.
+    /// [`Self::revisions`] is the read that shows lifecycle.
+    pub fn transition_lifecycle(
+        &mut self,
+        path: &str,
+        version: u32,
+        to: Lifecycle,
+        reason: Option<String>,
+        actor: String,
+        at: i64,
+    ) -> Result<u64> {
+        if !self.v2_writes {
+            return Err(v2_write_refused("a lifecycle op"));
+        }
+        assert_forward_path_is_not_a_synthetic_key(path)
+            .map_err(CatalogError::InvalidIdentifier)?;
+        let actor = actor.trim().to_string();
+        let bad = |m: String| Err(CatalogError::InvalidIdentifier(m));
+        if actor.is_empty() {
+            return bad("a lifecycle op needs a non-empty actor".into());
+        }
+        if actor.len() > MAX_ACTOR_BYTES || actor.chars().any(char::is_control) {
+            return bad(format!(
+                "a lifecycle op actor must be at most {MAX_ACTOR_BYTES} bytes without \
+                 control characters"
+            ));
+        }
+        if let Some(r) = &reason {
+            if r.trim().is_empty() || r.len() > MAX_LIFECYCLE_REASON_BYTES {
+                return bad(format!(
+                    "a lifecycle op reason, when given, must be non-blank and at most \
+                     {MAX_LIFECYCLE_REASON_BYTES} bytes (omit it for no reason)"
+                ));
+            }
+        }
+        if at < 0 {
+            return bad(format!("a lifecycle op `at` ({at}) cannot be negative"));
+        }
+        to.validate()
+            .map_err(|e| CatalogError::InvalidIdentifier(format!("lifecycle target: {e}")))?;
+
+        let ops: Vec<EntityOp> = self
+            .entities
+            .read_index_after(path, 0)
+            .map_err(from_ehdb)?
+            .into_iter()
+            .filter(|o| o.version == version && !o.op.is_type_index())
+            .collect();
+        let registered = ops.iter().any(|o| match &o.op {
+            EntityOpKind::Registered(_) => true,
+            EntityOpKind::Archived { .. }
+            | EntityOpKind::Restored
+            | EntityOpKind::Lifecycle { .. }
+            | EntityOpKind::TypeIndex { .. } => false,
+        });
+        if !registered {
+            return Err(CatalogError::NotFound(format!(
+                "{path:?} version {version} is not registered; a lifecycle op needs a \
+                 registered revision"
+            )));
+        }
+        let current = catalog_model::revision::fold_lifecycle(ops.iter().map(|o| &o.op));
+        current.transition(to.clone()).map_err(|e| {
+            CatalogError::InvalidState(format!(
+                "lifecycle transition refused for {path:?} version {version}: {e}"
+            ))
+        })?;
+
+        self.append_entity(EntityOp {
+            op_seq: 0,
+            path: path.to_string(),
+            version,
+            op: EntityOpKind::Lifecycle {
+                to,
+                at,
+                reason,
+                actor,
+            },
+            // §2.1: a lifecycle op carries its actor inline, never in the envelope.
+            actor: None,
+        })
     }
 
     /// Recompute a path's presence in the type listing after an archive or restore.
@@ -537,7 +792,11 @@ impl CatalogStore {
         let ops = self.entities.read_index_after(path, 0).map_err(from_ehdb)?;
         let type_name = ops.iter().rev().find_map(|o| match &o.op {
             EntityOpKind::Registered(e) => Some(e.resource_type.clone()),
-            _ => None,
+            // A lifecycle op names no type and must not shadow the registration.
+            EntityOpKind::Archived { .. }
+            | EntityOpKind::Restored
+            | EntityOpKind::Lifecycle { .. }
+            | EntityOpKind::TypeIndex { .. } => None,
         });
         let Some(type_name) = type_name else {
             return Ok(());
@@ -609,11 +868,9 @@ impl CatalogStore {
             op_seq: 0,
             path: path.to_string(),
             op: AttributeOpKind::Set(Box::new(attr)),
+            actor: None,
         };
-        let forward_seq = self
-            .attributes
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)?;
+        let forward_seq = self.append_attribute(op)?;
         self.write_reverse(path, &name, true)?;
         Ok(forward_seq)
     }
@@ -637,11 +894,9 @@ impl CatalogStore {
                 name: name.to_string(),
                 lang: None,
             },
+            actor: None,
         };
-        let forward_seq = self
-            .attributes
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)?;
+        let forward_seq = self.append_attribute(op)?;
         self.write_reverse(path, name, false)?;
         Ok(forward_seq)
     }
@@ -658,10 +913,9 @@ impl CatalogStore {
                 path: path.to_string(),
                 live,
             },
+            actor: None,
         };
-        self.attributes
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)
+        self.append_attribute(op)
     }
 
     /// Assert an edge, writing the forward row **and** its reverse-edge row.
@@ -911,6 +1165,9 @@ impl CatalogStore {
     ) -> Result<Registered> {
         assert_forward_path_is_not_a_synthetic_key(&entity.path)
             .map_err(CatalogError::InvalidIdentifier)?;
+        // The v2 gate for `Entity.meta`, before the type/immutability checks and
+        // before extraction or any append (see `register`).
+        self.check_registration_meta(&entity)?;
         if let Some(op_seq) = self.check_registration(&entity)? {
             return Ok(Registered {
                 op_seq,
@@ -972,7 +1229,16 @@ impl CatalogStore {
         // Type-index rows excluded from the fold INPUT; see the same note on
         // `attributes`. They carry `version: 0`, so admitting them would create a
         // phantom version 0 alongside the real ones.
-        let ops: Vec<_> = ops.into_iter().filter(|o| !o.op.is_type_index()).collect();
+        //
+        // ⚠⚠ Lifecycle ops (PR 11) are excluded from the fold INPUT too. They are
+        // per-version rows, so admitting them would make a lifecycle op the "latest
+        // op" of its version and the match below would drop the version — a yank or
+        // deprecation would silently HIDE the entity from this v1 read. Lifecycle is
+        // shown by `revisions()`; v1 reads are unchanged by it in this release.
+        let ops: Vec<_> = ops
+            .into_iter()
+            .filter(|o| !o.op.is_type_index() && !o.op.is_lifecycle())
+            .collect();
         let folded = fold_latest_by(ops, |o| o.version);
         let mut out = Vec::new();
         for op in folded.into_values() {
@@ -983,7 +1249,7 @@ impl CatalogStore {
                 // record. Skipped, deliberately.
                 EntityOpKind::Archived { .. } | EntityOpKind::Restored => {}
                 // Unreachable: filtered above.
-                EntityOpKind::TypeIndex { .. } => {}
+                EntityOpKind::TypeIndex { .. } | EntityOpKind::Lifecycle { .. } => {}
             }
         }
         Ok(out)
@@ -1001,6 +1267,9 @@ impl CatalogStore {
                 EntityOpKind::Registered(e) => slot.0 = Some(*e),
                 EntityOpKind::Archived { at } => slot.1 = Some(at),
                 EntityOpKind::Restored => slot.1 = None,
+                // Lifecycle never changes the v1 view (PR 11): a yanked revision is
+                // still the latest live one for this v1 read; resolve (PR 19) skips it.
+                EntityOpKind::Lifecycle { .. } => {}
                 // Unreachable: filtered above.
                 EntityOpKind::TypeIndex { .. } => {}
             }
@@ -1012,6 +1281,47 @@ impl CatalogStore {
                 (Some(e), None) => Some(e),
                 _ => None,
             }))
+    }
+
+    /// **The v2 view of every revision at `path`** (PR 11), sorted by version —
+    /// archived revisions **included**, with their distinct `archived` flag.
+    ///
+    /// Each revision's ops (type-index rows excluded) are grouped **per version** —
+    /// never `.last()` over the path — and folded in log order by
+    /// [`RevisionView::fold`]: the latest `Registered` op is the entity, the latest
+    /// archive/restore decides `archived`, the latest lifecycle op decides the
+    /// lifecycle (`Published` when there is none: the §3.5 upcast), and the digest is
+    /// `meta`'s, else computed from the body, else `legacy-raw-only`. A version with
+    /// no `Registered` op is skipped (nothing to show, as in [`Self::versions`]).
+    ///
+    /// Reads v2 records whatever [`V2_WRITES_ENV`] says. Nothing is persisted.
+    pub fn revisions(&self, path: &str) -> Result<Vec<RevisionView>> {
+        let ops = self.entities.read_index_after(path, 0).map_err(from_ehdb)?;
+        let mut per_version: BTreeMap<u32, Vec<EntityOpKind>> = BTreeMap::new();
+        for op in ops {
+            if op.op.is_type_index() {
+                continue;
+            }
+            per_version.entry(op.version).or_default().push(op.op);
+        }
+        Ok(per_version
+            .into_values()
+            .filter_map(|ops| RevisionView::fold(&ops))
+            .collect())
+    }
+
+    /// The v2 view of one revision, archived or not; `None` when `(path, version)`
+    /// was never registered. See [`Self::revisions`].
+    pub fn revision(&self, path: &str, version: u32) -> Result<Option<RevisionView>> {
+        let ops: Vec<EntityOpKind> = self
+            .entities
+            .read_index_after(path, 0)
+            .map_err(from_ehdb)?
+            .into_iter()
+            .filter(|o| o.version == version && !o.op.is_type_index())
+            .map(|o| o.op)
+            .collect();
+        Ok(RevisionView::fold(&ops))
     }
 
     /// Every live attribute on `path`, keyed by name.
@@ -1121,14 +1431,13 @@ impl CatalogStore {
                 name: name.to_string(),
                 lang: Some(lang.trim().to_lowercase()),
             },
+            actor: None,
         };
         // ⚠ No reverse-index tombstone here, deliberately: the reverse index answers
         // "which resources carry attribute N", which stays true while ANY language or
         // the neutral value remains. Tombstoning on one translation would drop the
         // resource from that answer while it still carries the attribute.
-        self.attributes
-            .append_writer_assigned(op)
-            .map_err(from_ehdb)
+        self.append_attribute(op)
     }
 
     /// **Reverse lookup: every live resource carrying the attribute `name`.**
@@ -1525,6 +1834,282 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].actor.as_deref(), Some("token:publish"));
         assert_eq!(s.relations_from("a/actor").expect("read").len(), 1);
+    }
+
+    fn v1_entity(path: &str, version: u32) -> Entity {
+        Entity {
+            resource_type: "playbook".into(),
+            path: path.into(),
+            version,
+            entity_id: 1,
+            content: None,
+            content_sha256: "0".repeat(64),
+            archived_at: None,
+            meta: None,
+        }
+    }
+
+    fn entity_op_count(s: &CatalogStore, key: &str) -> usize {
+        s.entities.read_index_after(key, 0).expect("read").len()
+    }
+
+    fn attribute_op_count(s: &CatalogStore, key: &str) -> usize {
+        s.attributes.read_index_after(key, 0).expect("read").len()
+    }
+
+    /// No public API sets `EntityOp.actor` (that is the v2 write API, PR 20), so the
+    /// c1 envelope gate is exercised at the private choke point every c1 append goes
+    /// through — for every v1 payload kind.
+    #[test]
+    fn an_actor_on_an_entity_op_is_refused_unless_v2_writes_are_on() {
+        let ops = || {
+            vec![
+                EntityOpKind::Registered(Box::new(v1_entity("a/actor", 1))),
+                EntityOpKind::Archived { at: 1 },
+                EntityOpKind::Restored,
+            ]
+            .into_iter()
+            .map(|op| EntityOp {
+                op_seq: 0,
+                path: "a/actor".into(),
+                version: 1,
+                op,
+                actor: Some("token:publish".into()),
+            })
+            .collect::<Vec<_>>()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut off =
+            CatalogStore::open(&StoreConfig::new(dir.path().join("off")).with_v2_writes(false))
+                .expect("open");
+        for (written, op) in ops().into_iter().enumerate() {
+            let msg = off
+                .append_entity(op.clone())
+                .expect_err("must refuse")
+                .to_string();
+            assert!(
+                msg.starts_with("invalid identifier: v2 write refused: an op envelope `actor`")
+                    && msg.contains(V2_WRITES_ENV),
+                "{msg}"
+            );
+            assert_eq!(
+                entity_op_count(&off, "a/actor"),
+                written,
+                "nothing may be written by the refusal"
+            );
+            // The same op without the envelope is a v1 record and is accepted.
+            let mut v1 = op;
+            v1.actor = None;
+            off.append_entity(v1).expect("v1 op");
+        }
+        assert_eq!(entity_op_count(&off, "a/actor"), 3);
+        // A type-index row with an actor is refused too (it is keyed by its index).
+        let ti = EntityOp {
+            op_seq: 0,
+            path: "a/actor".into(),
+            version: 0,
+            op: EntityOpKind::TypeIndex {
+                index: crate::datasets::type_key("playbook"),
+                path: "a/actor".into(),
+                live: true,
+            },
+            actor: Some("token:publish".into()),
+        };
+        assert!(off.append_entity(ti).is_err());
+        assert_eq!(
+            entity_op_count(&off, &crate::datasets::type_key("playbook")),
+            0
+        );
+
+        let root = dir.path().join("on");
+        {
+            let mut on =
+                CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(true)).expect("open");
+            on.append_entity(ops().remove(0))
+                .expect("gate on accepts an actor");
+        }
+        // Reads never depend on the gate: the record reads and folds with it off.
+        let s = CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(false)).expect("reopen");
+        let read = s.entities.read_index_after("a/actor", 0).expect("read");
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].actor.as_deref(), Some("token:publish"));
+        assert_eq!(s.versions("a/actor").expect("versions").len(), 1);
+    }
+
+    /// A lifecycle op with an envelope actor (actor in two places, §2.1) is refused
+    /// at the c1 choke point even with v2 writes on, and nothing is written.
+    #[test]
+    fn a_lifecycle_op_with_an_envelope_actor_is_refused_even_with_the_gate_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(true)).expect("open");
+        s.register(v1_entity("a/two", 1)).expect("register");
+        let before = entity_op_count(&s, "a/two");
+        let op = |actor: Option<&str>| EntityOp {
+            op_seq: 0,
+            path: "a/two".into(),
+            version: 1,
+            op: EntityOpKind::Lifecycle {
+                to: Lifecycle::yanked("cve").unwrap(),
+                at: 1,
+                reason: None,
+                actor: "token:admin".into(),
+            },
+            actor: actor.map(str::to_string),
+        };
+        let msg = s
+            .append_entity(op(Some("token:x")))
+            .expect_err("actor in two places")
+            .to_string();
+        assert!(
+            msg.starts_with("invalid identifier:") && msg.contains("envelope `actor`"),
+            "{msg}"
+        );
+        assert_eq!(entity_op_count(&s, "a/two"), before, "nothing written");
+        s.append_entity(op(None)).expect("inline actor only");
+    }
+
+    /// The c3 envelope gate, at the private choke point every c3 append goes through.
+    #[test]
+    fn an_actor_on_an_attribute_op_is_refused_unless_v2_writes_are_on() {
+        use catalog_model::AttributeValue;
+        let set = |actor: Option<&str>| AttributeOp {
+            op_seq: 0,
+            path: "a/attr".into(),
+            op: AttributeOpKind::Set(Box::new(Attribute::new(
+                1,
+                "labels.team",
+                AttributeValue::Text("data".into()),
+            ))),
+            actor: actor.map(str::to_string),
+        };
+        let reverse = AttributeOp {
+            op_seq: 0,
+            path: "a/attr".into(),
+            op: AttributeOpKind::Reverse {
+                index: crate::datasets::reverse_key("labels.team"),
+                path: "a/attr".into(),
+                live: true,
+            },
+            actor: Some("token:publish".into()),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut off =
+            CatalogStore::open(&StoreConfig::new(dir.path().join("off")).with_v2_writes(false))
+                .expect("open");
+        for op in [set(Some("token:publish")), reverse.clone()] {
+            let msg = off
+                .append_attribute(op)
+                .expect_err("must refuse")
+                .to_string();
+            assert!(
+                msg.starts_with("invalid identifier: v2 write refused: an op envelope `actor`"),
+                "{msg}"
+            );
+        }
+        assert_eq!(attribute_op_count(&off, "a/attr"), 0);
+        assert_eq!(
+            attribute_op_count(&off, &crate::datasets::reverse_key("labels.team")),
+            0
+        );
+        off.append_attribute(set(None)).expect("v1 op");
+        assert_eq!(attribute_op_count(&off, "a/attr"), 1);
+
+        let root = dir.path().join("on");
+        {
+            let mut on =
+                CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(true)).expect("open");
+            on.append_attribute(set(Some("token:publish")))
+                .expect("gate on");
+            on.append_attribute(reverse).expect("gate on");
+        }
+        let s = CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(false)).expect("reopen");
+        assert_eq!(s.attributes("a/attr").expect("attrs").len(), 1);
+        assert_eq!(
+            s.resources_with_attribute("labels.team").expect("reverse"),
+            vec!["a/attr".to_string()]
+        );
+    }
+
+    /// The persisted lifecycle op: actor inline (trimmed), envelope absent, `at` and
+    /// `reason` as given.
+    #[test]
+    fn a_lifecycle_op_is_persisted_with_the_actor_inline_and_no_envelope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(true)).expect("open");
+        s.register(v1_entity("a/l", 1)).expect("register");
+        let seq = s
+            .transition_lifecycle(
+                "a/l",
+                1,
+                Lifecycle::yanked("cve").unwrap(),
+                Some("CVE-2026-1".into()),
+                "  token:admin \n".into(),
+                42,
+            )
+            .expect("yank");
+        let ops = s.entities.read_index_after("a/l", 0).expect("read");
+        let op = ops.iter().find(|o| o.op_seq == seq).expect("the op");
+        assert_eq!(op.actor, None, "§2.1: the envelope stays absent");
+        assert_eq!(op.version, 1);
+        assert_eq!(
+            op.op,
+            EntityOpKind::Lifecycle {
+                to: Lifecycle::yanked("cve").unwrap(),
+                at: 42,
+                reason: Some("CVE-2026-1".into()),
+                actor: "token:admin".into(),
+            }
+        );
+    }
+
+    /// `Draft` cannot be reached through this PR's API (no op starts a revision as
+    /// Draft until PR 12's publish, and `Published → Draft` is illegal), so a Draft
+    /// op is seeded at the c1 choke point — as a future writer would record it — and
+    /// the transition rules are checked from there.
+    #[test]
+    fn transitions_out_of_a_seeded_draft_follow_the_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(true)).expect("open");
+        s.register(v1_entity("a/d", 1)).expect("register");
+        s.append_entity(EntityOp {
+            op_seq: 0,
+            path: "a/d".into(),
+            version: 1,
+            op: EntityOpKind::Lifecycle {
+                to: Lifecycle::Draft,
+                at: 1,
+                reason: None,
+                actor: "token:publish".into(),
+            },
+            actor: None,
+        })
+        .expect("seed draft");
+        assert_eq!(
+            s.revision("a/d", 1).unwrap().unwrap().lifecycle,
+            Lifecycle::Draft
+        );
+        for refused in [
+            Lifecycle::Draft,
+            Lifecycle::Deprecated { replacement: None },
+            Lifecycle::yanked("x").unwrap(),
+        ] {
+            let err = s
+                .transition_lifecycle("a/d", 1, refused.clone(), None, "t".into(), 2)
+                .expect_err("refused");
+            assert!(
+                matches!(err, CatalogError::InvalidState(_)),
+                "{refused}: {err}"
+            );
+        }
+        s.transition_lifecycle("a/d", 1, Lifecycle::Published, None, "t".into(), 3)
+            .expect("draft -> published");
+        assert_eq!(
+            s.revision("a/d", 1).unwrap().unwrap().lifecycle,
+            Lifecycle::Published
+        );
     }
 
     /// An explicit override wins over the environment, whatever it holds.

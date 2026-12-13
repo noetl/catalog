@@ -53,6 +53,7 @@ fn entity(rt: &str, path: &str, version: u32, content: &str) -> Entity {
         content: Some(content.into()),
         content_sha256: hash(content),
         archived_at: None,
+        meta: None,
     }
 }
 
@@ -577,6 +578,7 @@ fn fixture_entity(path: &str, version: u32, content: Option<&str>) -> Entity {
         content: content.map(str::to_string),
         content_sha256: format!("{version:064}"),
         archived_at: None,
+        meta: None,
     }
 }
 

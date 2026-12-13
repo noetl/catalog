@@ -1,10 +1,12 @@
 //! Version lifecycle and version metadata (design/unified-catalog.md §2.3).
 //!
-//! Pure, in-memory types. **Nothing here is persisted by this PR (roadmap PR 5).**
-//! PR 11 adds `Entity.meta: Option<VersionMeta>` and the c1 op
-//! `EntityOpKind::Lifecycle { to, at, reason, actor }`; until then a
-//! [`VersionMeta`] and a [`Lifecycle`] travel *next to* an entity in
-//! [`crate::typed::Parts`], never inside it.
+//! Pure types. Their persisted homes arrived in roadmap PR 11 (the reader release):
+//! `Entity.meta: Option<VersionMeta>` and the c1 op
+//! `EntityOpKind::Lifecycle { to, at, reason, actor }`, folded at read time by
+//! [`crate::revision::RevisionView`] (no lifecycle op ⇒ `Published`). The store
+//! writes neither unless `CATALOG_V2_WRITES=on`. The typed facades still carry a
+//! [`VersionMeta`] and a [`Lifecycle`] *next to* the entity in
+//! [`crate::typed::Parts`]; moving them in on publish is PR 12.
 //!
 //! # Lifecycle
 //!
@@ -69,7 +71,7 @@ pub enum LifecycleError {
 /// transition graph and why `Archived` is not a state.
 ///
 /// Serialized internally tagged by `state` with a lowercase spelling, which is the
-/// stable wire form PR 11 persists:
+/// stable wire form PR 11 persists (as `EntityOpKind::Lifecycle::to`):
 /// `{"state":"draft"}`, `{"state":"published"}`,
 /// `{"state":"deprecated","replacement":{"path":"a/b","selector":"2"}}`
 /// (replacement omitted when `None`; a [`CatalogRef`] is an object, see
@@ -141,8 +143,8 @@ impl Lifecycle {
     }
 
     /// Whether `self → to` is one of the five allowed edges **and** `to` is a
-    /// valid value. Pure; the store (PR 11/20) calls this before writing a
-    /// lifecycle op.
+    /// valid value. Pure; the store's `transition_lifecycle` (PR 11) applies the
+    /// same rule (via [`Lifecycle::transition`]) before writing a lifecycle op.
     pub fn can_transition_to(&self, to: &Lifecycle) -> bool {
         to.validate().is_ok() && edge_allowed(self.state(), to.state())
     }
@@ -277,15 +279,17 @@ pub const SOURCE_PREFIXES: [&str; 3] = ["git:", "bundle:", "synth:"];
 /// The exact `source` value for an API publish.
 pub const SOURCE_API: &str = "api";
 
-/// Version metadata (§2.3). Becomes `Entity.meta` in PR 11; in PR 5 it is carried
-/// next to the entity in [`crate::typed::Parts::meta`] and is not persisted.
+/// Version metadata (§2.3), persisted as `Entity.meta` (PR 11; written only with
+/// `CATALOG_V2_WRITES=on`). The typed facades still carry it next to the entity in
+/// [`crate::typed::Parts::meta`] until PR 12's publish moves it in.
 ///
 /// Serde: every `Option` field is omitted when `None` and defaults when absent.
 /// **Unknown fields are refused** (`deny_unknown_fields`), consistent with
 /// [`crate::Entity`], [`crate::Attribute`] and [`crate::ResourceType`]: a field this
 /// version of the model does not know is a newer writer's data, and dropping it
-/// on a read-modify-write would lose it silently. PR 11's upcasting rules
-/// (§3.5) decide how a reader meets newer fields.
+/// on a read-modify-write would lose it silently. Upcasting (§3.5, PR 11) is about
+/// *older* records (no `meta` at all ⇒ read-time `Published` + lazily computed
+/// digest); a newer field is unreadable here by design (reader-before-writer).
 ///
 /// Deserialization also runs [`VersionMeta::validate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

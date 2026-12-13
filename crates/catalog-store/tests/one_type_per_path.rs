@@ -53,6 +53,7 @@ fn entity(rt: &str, path: &str, version: u32, content: &str) -> Entity {
         content: Some(content.into()),
         content_sha256: hash(content),
         archived_at: None,
+        meta: None,
     }
 }
 
@@ -442,6 +443,7 @@ fn legacy_append_registration(root: &Path, e: Entity) {
         path: path.clone(),
         version,
         op: EntityOpKind::Registered(Box::new(e)),
+        actor: None,
     })
     .expect("forward");
     eng.append_writer_assigned(EntityOp {
@@ -453,6 +455,7 @@ fn legacy_append_registration(root: &Path, e: Entity) {
             path,
             live: true,
         },
+        actor: None,
     })
     .expect("type index");
 }

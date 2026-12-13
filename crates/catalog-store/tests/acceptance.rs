@@ -23,6 +23,7 @@ fn entity(path: &str, version: u32) -> Entity {
         content: Some(format!("# v{version}")),
         content_sha256: format!("{version:064}"),
         archived_at: None,
+        meta: None,
     }
 }
 

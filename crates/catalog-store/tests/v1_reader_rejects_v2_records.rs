@@ -6,14 +6,26 @@
 //! derives and `#[serde]` attributes — from tag `v1.0.1` (756f3c6), with doc comments
 //! dropped. It is what a v1.0.x binary deserializes a c2 record into.
 //!
+//! *PR 11 (release N) adds* the c1 and c3 records the same way: `EntityOp`,
+//! `EntityOpKind`, `Entity`, `AttributeOp`, `AttributeOpKind`, `Attribute`,
+//! `AttributeValue` (from `git show v1.0.1:crates/catalog-model/src/{ops,entity,attribute}.rs`),
+//! and the c1/c3 tests at the end of this file: every v1-shaped c1/c3 record the
+//! current code writes is readable by v1.0.1, and a `Registered` with `meta`, a
+//! `Lifecycle` op, an `EntityOp` with `actor` and an `AttributeOp` with `actor` are
+//! rejected.
+//!
 //! The test proves two things:
 //!
-//! 1. every record the **current** code writes with v1 shapes (a v1 kind, a v1
-//!    provenance, `actor: None`) is still readable by that frozen v1 reader; and
-//! 2. a record carrying `DependsOn`, `Produces`, `Consumes`, `Provenance::Resolved`
-//!    or an envelope `actor` is **rejected** by it — not skipped, not defaulted: the
-//!    whole record fails to deserialize, so a v1 binary reading a c2 log containing
-//!    one cannot fold that path at all.
+//! 1. every record the **current** code writes with v1 shapes is still readable by
+//!    that frozen v1 reader: c2 with a v1 kind, a v1 provenance and `actor: None`;
+//!    c1 `Registered` (no `meta`) / `Archived` / `Restored` / `TypeIndex` with
+//!    `actor: None`; c3 `Set` / `Unset` / `Reverse` with `actor: None`; and
+//! 2. a v2 record is **rejected** by it — not skipped, not defaulted: the whole
+//!    record fails to deserialize, so a v1 binary reading a log containing one
+//!    cannot fold that path at all. v2 records are: a c2 op carrying `DependsOn`,
+//!    `Produces`, `Consumes`, `Provenance::Resolved` or an envelope `actor`; a c1
+//!    `Registered` with `meta`, a `Lifecycle` op, or an `EntityOp` with an envelope
+//!    `actor`; a c3 `AttributeOp` with an envelope `actor`.
 //!
 //! # Why this makes reader-before-writer and `CATALOG_V2_WRITES` mandatory
 //!
@@ -25,11 +37,14 @@
 //! environment sharing the store root (design/unified-catalog.md §3.5, ADR-4).
 //! Rolling back past release N once v2 writes are on is not supported.
 
+use catalog_model::lifecycle::MEDIA_TYPE_PLAYBOOK;
 use catalog_model::{
-    Constraint, DepRole, DependencySpec, Digest, EntityRef, ForeignKey, Provenance,
-    ReferentialAction, Relation, RelationKind,
+    Attribute, AttributeValue, Constraint, DepRole, DependencySpec, Digest, Entity, EntityRef,
+    ForeignKey, Lifecycle, Provenance, ReferentialAction, Relation, RelationKind, VersionMeta,
 };
-use catalog_store::{RelationOp, RelationOpKind};
+use catalog_store::{
+    AttributeOp, AttributeOpKind, EntityOp, EntityOpKind, RelationOp, RelationOpKind,
+};
 
 /// Verbatim v1.0.1 serde shapes (doc comments and impls dropped).
 mod v1 {
@@ -123,6 +138,100 @@ mod v1 {
         pub op_seq: u64,
         pub from_path: String,
         pub op: RelationOpKind,
+    }
+
+    // --- c1 (v1.0.1 crates/catalog-model/src/{entity,ops}.rs) -------------------
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Entity {
+        pub resource_type: String,
+
+        pub path: String,
+
+        pub version: u32,
+
+        pub entity_id: i64,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub content: Option<String>,
+
+        pub content_sha256: String,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub archived_at: Option<i64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    pub enum EntityOpKind {
+        Registered(Box<Entity>),
+        Archived {
+            at: i64,
+        },
+        Restored,
+        TypeIndex {
+            index: String,
+            path: String,
+            live: bool,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct EntityOp {
+        pub op_seq: u64,
+        pub path: String,
+        pub version: u32,
+        pub op: EntityOpKind,
+    }
+
+    // --- c3 (v1.0.1 crates/catalog-model/src/{attribute,ops}.rs) ----------------
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+    pub enum AttributeValue {
+        Text(String),
+        Integer(i64),
+        Measure(f64),
+        Flag(bool),
+        Timestamp(i64),
+        Ref(EntityRef),
+        Json(serde_json::Value),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Attribute {
+        pub entity_id: i64,
+        pub name: String,
+        pub value: AttributeValue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub lang: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    pub enum AttributeOpKind {
+        Set(Box<Attribute>),
+        Unset {
+            name: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            lang: Option<String>,
+        },
+        Reverse {
+            index: String,
+            path: String,
+            live: bool,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct AttributeOp {
+        pub op_seq: u64,
+        pub path: String,
+        pub op: AttributeOpKind,
     }
 }
 
@@ -291,6 +400,253 @@ fn a_v1_reader_rejects_every_v2_record() {
         assert_eq!(back, op, "{what} must round-trip under the current reader");
         // …and v1.0.1 cannot.
         let err = serde_json::from_str::<v1::RelationOp>(&bytes)
+            .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+        println!("v1.0.1 rejects {what}: {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// c1 / c3 (PR 11)
+// ---------------------------------------------------------------------------
+
+fn v1_entity(content: Option<&str>, archived_at: Option<i64>) -> Entity {
+    Entity {
+        resource_type: "playbook".into(),
+        path: "a/parent".into(),
+        version: 3,
+        entity_id: 12,
+        content: content.map(str::to_string),
+        content_sha256: "c".repeat(64),
+        archived_at,
+        meta: None,
+    }
+}
+
+fn entity_op(op: EntityOpKind, actor: Option<&str>) -> EntityOp {
+    EntityOp {
+        op_seq: 11,
+        path: "a/parent".into(),
+        version: 3,
+        op,
+        actor: actor.map(str::to_string),
+    }
+}
+
+fn attribute_op(op: AttributeOpKind, actor: Option<&str>) -> AttributeOp {
+    AttributeOp {
+        op_seq: 12,
+        path: "a/parent".into(),
+        op,
+        actor: actor.map(str::to_string),
+    }
+}
+
+fn v1_entity_ops() -> Vec<EntityOp> {
+    let mut ops = Vec::new();
+    for content in [None, Some("k: v\n"), Some("")] {
+        for archived_at in [None, Some(1_700_000_000_000_000)] {
+            ops.push(entity_op(
+                EntityOpKind::Registered(Box::new(v1_entity(content, archived_at))),
+                None,
+            ));
+        }
+    }
+    ops.push(entity_op(EntityOpKind::Archived { at: 5 }, None));
+    ops.push(entity_op(EntityOpKind::Restored, None));
+    for live in [true, false] {
+        ops.push(entity_op(
+            EntityOpKind::TypeIndex {
+                index: "\u{1}type/playbook".into(),
+                path: "a/parent".into(),
+                live,
+            },
+            None,
+        ));
+    }
+    ops
+}
+
+fn v1_attribute_ops() -> Vec<AttributeOp> {
+    let values = [
+        AttributeValue::Text("data".into()),
+        AttributeValue::Integer(-7),
+        AttributeValue::Measure(2.5),
+        AttributeValue::Flag(true),
+        AttributeValue::Timestamp(1_700_000_000_000_000),
+        AttributeValue::Ref(EntityRef::pinned("playbook", "a/child", 2)),
+        AttributeValue::Json(serde_json::json!({"k": [1, 2]})),
+    ];
+    let mut ops: Vec<AttributeOp> = values
+        .into_iter()
+        .map(|v| {
+            attribute_op(
+                AttributeOpKind::Set(Box::new(Attribute::new(12, "labels.x", v))),
+                None,
+            )
+        })
+        .collect();
+    ops.push(attribute_op(
+        AttributeOpKind::Set(Box::new(Attribute::localized(
+            12,
+            "category_name",
+            AttributeValue::Text("Kategorie".into()),
+            "de",
+        ))),
+        None,
+    ));
+    for lang in [None, Some("de".to_string())] {
+        ops.push(attribute_op(
+            AttributeOpKind::Unset {
+                name: "category_name".into(),
+                lang,
+            },
+            None,
+        ));
+    }
+    for live in [true, false] {
+        ops.push(attribute_op(
+            AttributeOpKind::Reverse {
+                index: "\u{1}attr/labels.x".into(),
+                path: "a/parent".into(),
+                live,
+            },
+            None,
+        ));
+    }
+    ops
+}
+
+/// (3) Every v1-shaped c1 and c3 record the current code writes (no `meta`, no
+/// `Lifecycle`, `actor: None`) is readable by v1.0.1 and re-encodes to the same
+/// bytes there — so `Entity.meta`, the new op and the envelope fields changed
+/// nothing on the wire for v1 records.
+#[test]
+fn a_v1_reader_reads_every_v1_shaped_c1_and_c3_record_the_current_code_writes() {
+    let entity_ops = v1_entity_ops();
+    assert_eq!(entity_ops.len(), 10, "c1 denominator");
+    for op in &entity_ops {
+        assert!(!op.is_v2(), "{op:?} is v1-shaped");
+        let bytes = serde_json::to_string(op).unwrap();
+        let old: v1::EntityOp = serde_json::from_str(&bytes)
+            .unwrap_or_else(|e| panic!("v1.0.1 must read {bytes}: {e}"));
+        assert_eq!(serde_json::to_string(&old).unwrap(), bytes, "same bytes");
+    }
+    let attribute_ops = v1_attribute_ops();
+    assert_eq!(attribute_ops.len(), 12, "c3 denominator");
+    for op in &attribute_ops {
+        assert!(!op.is_v2(), "{op:?} is v1-shaped");
+        let bytes = serde_json::to_string(op).unwrap();
+        let old: v1::AttributeOp = serde_json::from_str(&bytes)
+            .unwrap_or_else(|e| panic!("v1.0.1 must read {bytes}: {e}"));
+        assert_eq!(serde_json::to_string(&old).unwrap(), bytes, "same bytes");
+    }
+    println!(
+        "v1 reader accepted {} c1 and {} c3 v1-shaped records",
+        entity_ops.len(),
+        attribute_ops.len()
+    );
+}
+
+/// (4) Every v2 c1/c3 shape is rejected by v1.0.1 — and each is v2 by
+/// `EntityOp::is_v2` / `AttributeOp::is_v2`, which the store's c1/c3 gates key on.
+#[test]
+fn a_v1_reader_rejects_every_v2_c1_and_c3_record() {
+    let mut with_meta = v1_entity(Some("k: v\n"), None);
+    with_meta.meta = Some(VersionMeta::new(
+        Digest::sha256(b"canonical"),
+        MEDIA_TYPE_PLAYBOOK,
+    ));
+    let mut entity_cases: Vec<(String, EntityOp)> = vec![
+        (
+            "registered with meta".into(),
+            entity_op(EntityOpKind::Registered(Box::new(with_meta)), None),
+        ),
+        (
+            "registered with an envelope actor".into(),
+            entity_op(
+                EntityOpKind::Registered(Box::new(v1_entity(None, None))),
+                Some("token:publish"),
+            ),
+        ),
+        (
+            "archived with an envelope actor".into(),
+            entity_op(EntityOpKind::Archived { at: 1 }, Some("token:publish")),
+        ),
+    ];
+    for to in [
+        Lifecycle::Draft,
+        Lifecycle::Published,
+        Lifecycle::Deprecated { replacement: None },
+        Lifecycle::Yanked {
+            reason: "cve".into(),
+        },
+    ] {
+        for reason in [None, Some("r".to_string())] {
+            entity_cases.push((
+                format!("lifecycle -> {to} (reason {reason:?})"),
+                entity_op(
+                    EntityOpKind::Lifecycle {
+                        to: to.clone(),
+                        at: 1,
+                        reason,
+                        actor: "token:admin".into(),
+                    },
+                    None,
+                ),
+            ));
+        }
+    }
+    assert_eq!(entity_cases.len(), 11, "c1 denominator");
+    for (what, op) in entity_cases {
+        assert!(op.is_v2(), "{what} must classify as v2");
+        let bytes = serde_json::to_string(&op).unwrap();
+        let back: EntityOp = serde_json::from_str(&bytes).expect("current reader");
+        assert_eq!(back, op, "{what} must round-trip under the current reader");
+        let err = serde_json::from_str::<v1::EntityOp>(&bytes)
+            .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+        println!("v1.0.1 rejects {what}: {err}");
+    }
+
+    let attribute_cases = [
+        (
+            "set with an envelope actor",
+            attribute_op(
+                AttributeOpKind::Set(Box::new(Attribute::new(
+                    12,
+                    "labels.x",
+                    AttributeValue::Text("x".into()),
+                ))),
+                Some("token:publish"),
+            ),
+        ),
+        (
+            "reverse row with an envelope actor",
+            attribute_op(
+                AttributeOpKind::Reverse {
+                    index: "\u{1}attr/labels.x".into(),
+                    path: "a/parent".into(),
+                    live: true,
+                },
+                Some("token:publish"),
+            ),
+        ),
+        (
+            "unset with an envelope actor",
+            attribute_op(
+                AttributeOpKind::Unset {
+                    name: "labels.x".into(),
+                    lang: None,
+                },
+                Some("token:publish"),
+            ),
+        ),
+    ];
+    for (what, op) in attribute_cases {
+        assert!(op.is_v2(), "{what} must classify as v2");
+        let bytes = serde_json::to_string(&op).unwrap();
+        let back: AttributeOp = serde_json::from_str(&bytes).expect("current reader");
+        assert_eq!(back, op, "{what} must round-trip under the current reader");
+        let err = serde_json::from_str::<v1::AttributeOp>(&bytes)
             .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
         println!("v1.0.1 rejects {what}: {err}");
     }

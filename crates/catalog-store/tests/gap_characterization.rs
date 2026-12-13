@@ -30,6 +30,7 @@ fn entity(resource_type: &str, path: &str, version: u32, content: &str) -> Entit
         content: Some(content.into()),
         content_sha256: format!("{:064}", content.len()),
         archived_at: None,
+        meta: None,
     }
 }
 

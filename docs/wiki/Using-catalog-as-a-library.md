@@ -35,6 +35,7 @@ store.register(Entity {
     content: None,
     content_sha256: "0".repeat(64),
     archived_at: None,
+    meta: None,
 })?;
 
 assert_eq!(store.resources_of_type("playbook")?, vec!["examples/hello"]);

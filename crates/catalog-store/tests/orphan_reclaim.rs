@@ -47,6 +47,7 @@ fn entity(path: &str, v: u32) -> Entity {
         content: None,
         content_sha256: format!("{v:064}"),
         archived_at: None,
+        meta: None,
     }
 }
 
