@@ -141,6 +141,15 @@ pub struct Ticked {
     /// saving it, and a single combined number cannot show that. It is exactly what was
     /// measured before reclaim was wired in: 25 parts → 4, and disk **+42%**.
     pub reclaimed: usize,
+    /// v2 synthetic index rows (`\u{1}digest`, `\u{1}semver`, and the type-index row
+    /// of a published path) the **repair pass** re-derived from forward rows and
+    /// appended (design §3.4 crash ordering; roadmap PR 12). Zero on a healthy
+    /// store, and zero on a second tick right after a repair.
+    pub repaired: usize,
+    /// Missing v2 index rows the repair pass **found but did not write**, because v2
+    /// writes are off (a repair row is a v2 record). Nonzero only on a store written
+    /// with the gate on, crashed mid-publish, and reopened with it off.
+    pub repair_pending: usize,
 }
 
 /// Sealed-part counts per dataset.
@@ -282,9 +291,9 @@ pub trait CatalogRepository {
 
     // --- lifecycle ----------------------------------------------------------
 
-    /// Drive the backend's maintenance: for EHDB, seal aged parts, run pending merges
-    /// and reclaim what they superseded. ⚠ Must be called on a timer; see
-    /// `CatalogStore::tick`.
+    /// Drive the backend's maintenance: for EHDB, seal aged parts, run pending merges,
+    /// reclaim what they superseded, then re-derive missing v2 index rows (PR 12).
+    /// ⚠ Must be called on a timer; see `CatalogStore::tick`.
     ///
     /// In the trait because `POST /api/catalog/tick` and the CLI drive it through the
     /// repository; a backend with no such lifecycle returns all zeros.

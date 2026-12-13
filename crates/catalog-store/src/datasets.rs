@@ -138,6 +138,89 @@ pub const EDGE_TO_KEY_PREFIX: &str = "\u{1}to/";
 /// dataset, so there is still no fifth `Dataset` impl (AC3).
 pub const TYPE_REGISTRY_KEY: &str = "\u{1}alltypes";
 
+/// The prefix marking a `c1` row as a **digest-index** row (design §2.2, §3.1;
+/// roadmap PR 12): `\u{1}digest/<sha256hex>` → rows keyed `(path, revision)`.
+///
+/// **Global**, not per path: one digest may be held by revisions at several paths
+/// (dedup never crosses paths, §2.3), and by several revisions of one path (an
+/// import, or a republish after a yank/archive), so readers fold the rows **per
+/// path**, highest live revision ([`crate::CatalogStore::paths_with_digest`]),
+/// never `.last()`.
+pub const DIGEST_KEY_PREFIX: &str = "\u{1}digest/";
+
+/// The prefix marking a `c1` row as a **semver-index** row (§3.1; PR 12):
+/// `\u{1}semver/<path>\u{1f}<semver>` → the revision carrying that label.
+pub const SEMVER_KEY_PREFIX: &str = "\u{1}semver/";
+
+/// Separates the path from the semver in a semver-index key. A control character
+/// (US, unit separator), so it can never occur inside either half: `publish` /
+/// `import` only accept canonical [`catalog_model::CatalogPath`]s, which refuse every
+/// control character, and a semver has none. The key therefore splits one way only.
+pub const SEMVER_KEY_SEPARATOR: char = '\u{1f}';
+
+/// The digest-index key for a canonical digest: `\u{1}digest/<64 lowercase hex>`.
+/// The algorithm is implied (`sha256` is the only [`catalog_model::DigestAlg`]).
+pub fn digest_key(digest: &catalog_model::Digest) -> String {
+    format!("{DIGEST_KEY_PREFIX}{}", digest.hex())
+}
+
+/// The **identity** of a semver label for uniqueness and lookup:
+/// `MAJOR.MINOR.PATCH[-pre]`, i.e. build metadata dropped.
+///
+/// ADR-2: build metadata has no precedence, so `1.0.0+a` and `1.0.0+b` are one
+/// label for uniqueness (the PR 8 resolver refuses a candidate set holding both).
+/// Textual equality of this form is precedence equality, because the `semver`
+/// crate refuses leading zeros in numeric identifiers.
+pub fn semver_identity(v: &semver::Version) -> String {
+    let full = v.to_string();
+    match full.split_once('+') {
+        Some((label, _build)) => label.to_string(),
+        None => full,
+    }
+}
+
+/// The semver-index key: `\u{1}semver/<path>\u{1f}<MAJOR.MINOR.PATCH[-pre]>` (see
+/// [`semver_identity`] for why build metadata is not part of it).
+pub fn semver_key(path: &str, v: &semver::Version) -> String {
+    format!(
+        "{SEMVER_KEY_PREFIX}{path}{SEMVER_KEY_SEPARATOR}{}",
+        semver_identity(v)
+    )
+}
+
+/// Whether `index` is a v2 **revision-index** key (digest or semver), as opposed to
+/// a type-index key. Rows under these keys are v2 records whatever their payload
+/// shape says: the c1 gate classifies them so even without an envelope `actor`.
+pub fn is_revision_index_key(index: &str) -> bool {
+    index.starts_with(DIGEST_KEY_PREFIX) || index.starts_with(SEMVER_KEY_PREFIX)
+}
+
+/// **The one builder of a revision-index row** (PR 12), shared by `publish`,
+/// `import` and the `tick()` repair so the three cannot drift.
+///
+/// The persisted shape is the existing c1 synthetic-index row
+/// ([`EntityOpKind::TypeIndex`]) under a revision-index key — no new persisted
+/// variant (§2.1) — with:
+///
+/// * `EntityOp.path` = the payload `path` = the resource path;
+/// * `EntityOp.version` = the **revision** (a type row carries 0), so the row is
+///   keyed `(path, revision)` as §3.1 says;
+/// * `live: true` always: revision-index rows are append-only, never tombstoned;
+/// * the envelope `actor` (§2.1: every row a v2 operation writes carries it there).
+pub fn revision_index_op(index: String, path: &str, revision: u32, actor: &str) -> EntityOp {
+    EntityOp {
+        op_seq: 0,
+        path: path.to_string(),
+        version: revision,
+        op: EntityOpKind::TypeIndex {
+            index,
+            path: path.to_string(),
+            live: true,
+        },
+        actor: Some(actor.to_string()),
+    }
+}
+
 /// The reverse-edge key for a target path.
 pub fn edge_to_key(to_path: &str) -> String {
     format!("{EDGE_TO_KEY_PREFIX}{to_path}")
@@ -171,10 +254,10 @@ pub fn reverse_row_attribute_name(op: &AttributeOpKind) -> Option<&str> {
     }
 }
 
-/// A forward entity row's path must not intrude on either synthetic key space.
+/// A forward entity row's path must not intrude on any synthetic key space.
 ///
-/// Checks BOTH sentinels, not just this dataset's: a single `\u{1}` prefix test
-/// would be laxer, and naming both makes the error say which space was hit.
+/// Checks every sentinel by name, not just this dataset's: a single `\u{1}` prefix
+/// test would be laxer, and naming each makes the error say which space was hit.
 ///
 /// A free function rather than a method on [`EntityOp`] since the op types moved to
 /// `catalog_model::ops`: the guard is about this crate's key layout, so it stays
@@ -183,6 +266,10 @@ pub fn assert_forward_path_is_not_a_synthetic_key(path: &str) -> Result<(), Stri
     for (prefix, what) in [
         (TYPE_KEY_PREFIX, "type-index"),
         (REVERSE_KEY_PREFIX, "reverse-index"),
+        // PR 12: the c1 revision-index key spaces. A forward row keyed by one of
+        // these would answer `paths_with_digest` / `revision_by_semver`.
+        (DIGEST_KEY_PREFIX, "digest-index"),
+        (SEMVER_KEY_PREFIX, "semver-index"),
     ] {
         if path.starts_with(prefix) {
             return Err(format!(
@@ -434,6 +521,30 @@ mod tests {
             lang: None,
         };
         assert_eq!(reverse_row_attribute_name(&forward), None);
+    }
+
+    #[test]
+    fn revision_index_keys_are_disjoint_and_drop_build_metadata() {
+        let d = catalog_model::Digest::sha256(b"x");
+        let dk = digest_key(&d);
+        assert_eq!(dk, format!("\u{1}digest/{}", d.hex()));
+        let v = |s: &str| semver::Version::parse(s).unwrap();
+        assert_eq!(semver_identity(&v("1.2.3+build.5")), "1.2.3");
+        assert_eq!(semver_identity(&v("1.2.3-rc.1+b")), "1.2.3-rc.1");
+        assert_eq!(
+            semver_key("a/b", &v("1.2.3+x")),
+            semver_key("a/b", &v("1.2.3+y"))
+        );
+        assert_eq!(semver_key("a/b", &v("1.0.0")), "\u{1}semver/a/b\u{1f}1.0.0");
+        for k in [&dk, &semver_key("a/b", &v("1.0.0"))] {
+            assert!(is_revision_index_key(k));
+            assert!(assert_forward_path_is_not_a_synthetic_key(k).is_err());
+        }
+        assert!(!is_revision_index_key(&type_key("playbook")));
+        let op = revision_index_op(dk.clone(), "a/b", 3, "token:x");
+        assert_eq!(EntityDataset::index_key(&op), dk);
+        assert_eq!(op.version, 3);
+        assert!(op.is_v2(), "the envelope actor makes it v2");
     }
 
     #[test]

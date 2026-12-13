@@ -20,7 +20,7 @@
 //! | `Archived { at }` | `archived = true`, `archived_at = Some(at)` |
 //! | `Restored` | `archived = false`, `archived_at = None` |
 //! | `Lifecycle { to, .. }` | the lifecycle is `to` (the latest lifecycle op wins) |
-//! | `TypeIndex { .. }` | ignored (a path-level index row, never a revision fact) |
+//! | `TypeIndex { .. }` | ignored (a synthetic index row — type listing, or PR 12's `\u{1}digest`/`\u{1}semver` rows — never a revision fact) |
 //!
 //! **Archive and lifecycle are independent axes**: an archive or restore never
 //! changes the lifecycle, and a lifecycle op never archives or restores.
@@ -31,8 +31,10 @@
 //! registration, and every v2 registration nobody has transitioned yet. The digest:
 //!
 //! * `meta` present → `meta.canonical_digest`, [`DigestStatus::Meta`]. ⚠ **Shown
-//!   as recorded, not verified against `content`**: the store does not check that
-//!   `meta.canonical_digest` matches the body until PR 12;
+//!   as recorded, not re-verified against `content` here**. The store's PR 12
+//!   `publish()` / `import()` refuse a `meta.canonical_digest` that does not match
+//!   the body; a raw `register` of a meta-carrying entity (gate on, PR 11) still
+//!   stores it unverified;
 //! * else `content` present and [`crate::canonical_digest`] accepts it →
 //!   that digest, [`DigestStatus::Computed`];
 //! * else no digest, [`DigestStatus::LegacyRawOnly`] — only the raw-bytes
@@ -216,5 +218,38 @@ mod tests {
 
         let rearchived = RevisionView::fold([&reg, &EntityOpKind::Archived { at: 9 }]).unwrap();
         assert_eq!(rearchived.archived_at, Some(9));
+    }
+
+    /// PR 12: a revision-index row (the synthetic-index shape carrying a revision in
+    /// its envelope) is never a revision fact, round-trips, keeps the
+    /// envelope's `deny_unknown_fields`, and is v2 because of its envelope actor.
+    #[test]
+    fn a_revision_index_row_is_ignored_by_the_fold_and_is_v2_by_its_actor() {
+        use crate::ops::EntityOp;
+        let row = EntityOpKind::TypeIndex {
+            index: "\u{1}digest/00".into(),
+            path: "a/b".into(),
+            live: true,
+        };
+        let reg = EntityOpKind::Registered(Box::new(entity(None)));
+        let with = RevisionView::fold([&reg, &row]).unwrap();
+        assert_eq!(with, RevisionView::fold([&reg]).unwrap());
+        assert!(RevisionView::fold([&row]).is_none());
+        assert_eq!(fold_lifecycle([&row]), Lifecycle::Published);
+
+        let op = EntityOp {
+            op_seq: 4,
+            path: "a/b".into(),
+            version: 3,
+            op: row,
+            actor: Some("token:publish".into()),
+        };
+        assert!(op.is_v2() && !op.op.is_v2());
+        let bytes = serde_json::to_string(&op).unwrap();
+        assert_eq!(serde_json::from_str::<EntityOp>(&bytes).unwrap(), op);
+        // The envelope keeps `deny_unknown_fields` (the internally tagged payload
+        // variant never had it, in v1.0.1 either).
+        let extra = bytes.replacen("{\"op_seq\"", "{\"revision\":3,\"op_seq\"", 1);
+        assert!(serde_json::from_str::<EntityOp>(&extra).is_err());
     }
 }
