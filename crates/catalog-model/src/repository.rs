@@ -38,6 +38,77 @@ pub enum CatalogError {
 /// The result of a catalog operation.
 pub type CatalogResult<T> = Result<T, CatalogError>;
 
+/// A refusal to register a path under a resource type other than the one recorded for
+/// it (roadmap PR 10, "one resource type per path").
+///
+/// Carried as [`CatalogError::AlreadyExists`] — no new variant — so it renders
+/// `already exists: resource type conflict: …` and `catalog-api` maps it to **409**
+/// with no change. [`Self::from_error`] recovers the structured fields from that error
+/// so a caller (ingest's `TypeConflict` skip) can account for it without matching on
+/// prose. The message names the path and the types and **never** carries content.
+///
+/// The quoted values are JSON string literals (and `recorded` a JSON array), which is
+/// what makes the round trip exact for any path or type name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeConflict {
+    /// The path being registered.
+    pub path: String,
+    /// The resource type the refused registration asked for, as sent.
+    pub requested: String,
+    /// Every resource type ever recorded for the path, in the store's canonical
+    /// (lowercase) form, sorted. More than one only on a legacy pre-PR-10 store.
+    pub recorded: Vec<String>,
+}
+
+impl TypeConflict {
+    /// What follows `already exists: ` in the rendered error.
+    pub const MARKER: &'static str = "resource type conflict: path ";
+    const RECORDED: &'static str = " is recorded as resource type(s) ";
+    const REQUESTED: &'static str = "; refusing to register it as ";
+    const TAIL: &'static str = " — a path has exactly one resource type for its whole \
+                                history, and archiving its versions does not free it";
+
+    /// The error a store returns for this conflict.
+    pub fn into_error(self) -> CatalogError {
+        let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}"));
+        let recorded = serde_json::to_string(&self.recorded).unwrap_or_default();
+        CatalogError::AlreadyExists(format!(
+            "{}{}{}{recorded}{}{}{}",
+            Self::MARKER,
+            q(&self.path),
+            Self::RECORDED,
+            Self::REQUESTED,
+            q(&self.requested),
+            Self::TAIL
+        ))
+    }
+
+    /// The conflict an error describes, if it is one built by [`Self::into_error`].
+    pub fn from_error(e: &CatalogError) -> Option<Self> {
+        let CatalogError::AlreadyExists(msg) = e else {
+            return None;
+        };
+        let rest = msg.strip_prefix(Self::MARKER)?;
+        let (path, rest) = json_value::<String>(rest)?;
+        let rest = rest.strip_prefix(Self::RECORDED)?;
+        let (recorded, rest) = json_value::<Vec<String>>(rest)?;
+        let rest = rest.strip_prefix(Self::REQUESTED)?;
+        let (requested, rest) = json_value::<String>(rest)?;
+        (rest == Self::TAIL).then_some(Self {
+            path,
+            requested,
+            recorded,
+        })
+    }
+}
+
+/// One JSON value at the start of `s`, and what follows it.
+fn json_value<T: serde::de::DeserializeOwned>(s: &str) -> Option<(T, &str)> {
+    let mut it = serde_json::Deserializer::from_str(s).into_iter::<T>();
+    let v = it.next()?.ok()?;
+    Some((v, &s[it.byte_offset()..]))
+}
+
 /// What one [`CatalogRepository::register_from_source`] recorded.
 ///
 /// The counts are returned separately rather than summed, because they answer different
@@ -106,15 +177,21 @@ pub trait CatalogRepository {
     /// `content_sha256` again is a no-op that appends nothing and returns the
     /// **original** sequence; a different hash is [`CatalogError::AlreadyExists`]. An
     /// archived version still counts as written.
+    ///
+    /// A path has **one resource type** for its whole history (roadmap PR 10): a
+    /// registration under any other type — even a same-hash replay — is refused with a
+    /// [`TypeConflict`] (`already exists: resource type conflict: …`), checked before
+    /// immutability, appending nothing. Archiving every version does not free the path.
     fn register(&mut self, entity: Entity) -> CatalogResult<u64>;
 
     /// Register an entity from its source document, recording the relations and
     /// attributes extraction finds. Extraction never gates the registration; `Err` is a
     /// storage (or identifier) failure, never an extraction failure.
     ///
-    /// Same immutability rule as [`Self::register`], checked before extraction: a
-    /// same-hash replay appends nothing and returns the original `op_seq` with zero
-    /// counts; a different hash is `already exists:` and appends nothing.
+    /// Same type and immutability rules as [`Self::register`], checked before
+    /// extraction: a same-hash replay appends nothing and returns the original `op_seq`
+    /// with zero counts; a different hash or a different resource type is
+    /// `already exists:` and appends nothing (no entity, edge or attribute row).
     fn register_from_source(
         &mut self,
         entity: Entity,
@@ -216,4 +293,37 @@ pub trait CatalogRepository {
     /// Sealed parts per dataset, for `/api/catalog/health`. A backend without parts
     /// reports zeros.
     fn part_counts(&self) -> PartCounts;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_type_conflict_renders_as_already_exists_and_round_trips() {
+        let c = TypeConflict {
+            path: "odd \"path\"; is recorded as resource type(s) x".into(),
+            requested: "Credential".into(),
+            recorded: vec!["mcp".into(), "playbook".into()],
+        };
+        let e = c.clone().into_error();
+        assert!(matches!(e, CatalogError::AlreadyExists(_)));
+        let msg = e.to_string();
+        assert!(
+            msg.starts_with("already exists: resource type conflict: path "),
+            "{msg}"
+        );
+        assert_eq!(TypeConflict::from_error(&e), Some(c));
+    }
+
+    #[test]
+    fn other_errors_are_not_type_conflicts() {
+        for e in [
+            CatalogError::AlreadyExists("\"p\" version 1 is already registered".into()),
+            CatalogError::InvalidIdentifier("resource type conflict: path \"p\"".into()),
+            CatalogError::AlreadyExists("resource type conflict: path \"p\" garbage".into()),
+        ] {
+            assert_eq!(TypeConflict::from_error(&e), None, "{e}");
+        }
+    }
 }

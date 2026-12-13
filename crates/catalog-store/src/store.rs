@@ -272,17 +272,84 @@ impl CatalogStore {
     /// (both call `refresh_type_index`), but that is a side effect, not a repair path.
     /// Re-deriving missing synthetic rows from forward rows is deferred to the `tick()`
     /// repair pass (design §3.4).
+    ///
+    /// # One resource type per path (§7 row 10)
+    ///
+    /// Checked **before** the immutability rule: a path is refused under any
+    /// `resource_type` other than the one recorded for it, with
+    /// [`catalog_model::TypeConflict`] (`already exists: resource type conflict: …`,
+    /// HTTP 409), and nothing is appended. So a same-`(path, version)`, same-hash replay
+    /// under a *different* type is refused, not a no-op. See [`Self::check_single_type`]
+    /// for what "recorded" means (every `Registered` op ever written for the path —
+    /// archiving every version never frees it).
     pub fn register(&mut self, entity: Entity) -> Result<u64> {
         assert_forward_path_is_not_a_synthetic_key(&entity.path)
             .map_err(CatalogError::InvalidIdentifier)?;
-        if let Some(original) = self.check_version_immutable(&entity)? {
+        if let Some(original) = self.check_registration(&entity)? {
             return Ok(original);
         }
         self.append_registration(entity)
     }
 
+    /// Every check a registration must pass before any append, over **one** read of
+    /// the path's forward history: the type rule (PR 10) first, then immutability
+    /// (PR 9). `Ok(Some(seq))` is an idempotent replay (append nothing, return `seq`);
+    /// `Ok(None)` means append.
+    ///
+    /// ⚠ O(path history) under the single writer (§7 risks); deliberately uncached, so
+    /// it can never disagree with the log.
+    fn check_registration(&self, entity: &Entity) -> Result<Option<u64>> {
+        let ops = self
+            .entities
+            .read_index_after(&entity.path, 0)
+            .map_err(from_ehdb)?;
+        Self::check_single_type(entity, &ops)?;
+        Self::check_version_immutable(entity, ops)
+    }
+
+    /// **One resource type per path** (design/unified-catalog.md §7 row 10).
+    ///
+    /// The recorded types are folded from **every `Registered` forward op ever written
+    /// for the path** — every version, archived or restored, and every historical
+    /// `Registered` op of a version (including a pre-PR-9 overwrite). Never from
+    /// [`Self::versions`]/[`Self::latest`] (live views: archiving would free the path)
+    /// and never from the `\u{1}type/<kind>` index rows (derived, tombstoned on
+    /// archive). Lifecycle ops (`Archived`, `Restored`, and any later lifecycle state
+    /// such as PR 11's yank) are not `Registered` records, so no lifecycle state can
+    /// ever free a path for another type.
+    ///
+    /// Types compare in the store's canonical form, **lowercase** (`str::to_lowercase`,
+    /// not trimmed), the same normalisation [`crate::datasets::type_key`]
+    /// files the type listing under — so `Playbook` and `playbook` are one type, as
+    /// they already share one listing. The store never trimmed a type (`catalog-api`
+    /// trims and lowercases before calling; ingest lowercases `kind`).
+    ///
+    /// ⚠ **ASSUMPTION (spec-literal, legacy stores):** the requested type must equal
+    /// **every** type ever recorded. A pre-PR-10 path already recorded under two types
+    /// therefore accepts no further registration of any type (it is frozen); its reads,
+    /// archive and restore are unchanged and nothing is rewritten.
+    fn check_single_type(entity: &Entity, ops: &[EntityOp]) -> Result<()> {
+        let recorded: std::collections::BTreeSet<String> = ops
+            .iter()
+            .filter_map(|o| match &o.op {
+                EntityOpKind::Registered(e) => Some(e.resource_type.to_lowercase()),
+                _ => None,
+            })
+            .collect();
+        let requested = entity.resource_type.to_lowercase();
+        if recorded.iter().all(|t| *t == requested) {
+            return Ok(());
+        }
+        Err(catalog_model::TypeConflict {
+            path: entity.path.clone(),
+            requested: entity.resource_type.clone(),
+            recorded: recorded.into_iter().collect(),
+        }
+        .into_error())
+    }
+
     /// The **recorded** registration of `(path, version)`, if any: the forward op's
-    /// sequence and the entity it carries.
+    /// sequence and the entity it carries, from the path's forward `ops`.
     ///
     /// This is the immutability check's definition of "existing":
     ///
@@ -297,17 +364,16 @@ impl CatalogStore {
     /// * Pre-PR-9 stores may hold several `Registered` ops for one version (the old
     ///   overwrite). The **latest** is what `latest()`/`versions()` serve, so it is the
     ///   record compared against and its sequence is the one a no-op returns.
-    fn recorded_version(&self, path: &str, version: u32) -> Result<Option<(u64, Entity)>> {
-        let ops = self.entities.read_index_after(path, 0).map_err(from_ehdb)?;
+    fn recorded_version(ops: Vec<EntityOp>, version: u32) -> Option<(u64, Entity)> {
         let registered: Vec<_> = ops
             .into_iter()
             .filter(|o| o.version == version && matches!(o.op, EntityOpKind::Registered(_)))
             .collect();
         let mut folded = fold_latest_by(registered, |o| o.version);
-        Ok(folded.remove(&version).and_then(|o| match o.op {
+        folded.remove(&version).and_then(|o| match o.op {
             EntityOpKind::Registered(e) => Some((o.op_seq, *e)),
             _ => None,
-        }))
+        })
     }
 
     /// The immutability rule, before any append. `Ok(Some(seq))` is an idempotent
@@ -315,12 +381,13 @@ impl CatalogStore {
     /// append"; `Err(AlreadyExists)` is a different-content collision.
     ///
     /// ⚠ **ASSUMPTION (spec-literal, §7 row 9):** `content_sha256` equality alone is
-    /// the identity. A replay whose `resource_type`, `entity_id` or `content`
-    /// projection differs but whose hash matches is still a no-op: the recorded entity
-    /// wins and nothing about the replay is written. Refusing a different
-    /// `resource_type` on a path is PR 10's rule (single type per path), not this one.
-    fn check_version_immutable(&self, entity: &Entity) -> Result<Option<u64>> {
-        match self.recorded_version(&entity.path, entity.version)? {
+    /// the identity. A replay whose `entity_id` or `content` projection differs but
+    /// whose hash matches is still a **silent** no-op: the recorded entity wins and
+    /// nothing about the replay is written. A replay under a different
+    /// `resource_type` never reaches this check: [`Self::check_single_type`] runs first
+    /// and refuses it (PR 10 superseded PR 9's no-op for the cross-type case only).
+    fn check_version_immutable(entity: &Entity, ops: Vec<EntityOp>) -> Result<Option<u64>> {
+        match Self::recorded_version(ops, entity.version) {
             None => Ok(None),
             Some((seq, recorded)) if recorded.content_sha256 == entity.content_sha256 => {
                 Ok(Some(seq))
@@ -820,6 +887,11 @@ impl CatalogStore {
     ///   are still there and unchanged.
     /// * a different `content_sha256` → `already exists:`, and nothing is appended.
     ///
+    /// The one-type-per-path rule (§7 row 10, see [`Self::register`]) runs before
+    /// both: a path recorded under another type is refused with
+    /// `already exists: resource type conflict: …` and nothing is appended — no entity,
+    /// type-index, relation or attribute row.
+    ///
     /// ⚠ **A replay does not heal a half-written registration.** A call that crashed
     /// after the forward row but before its type-index row or all of its extraction
     /// edges/attributes leaves a partial registration; a same-hash replay is still a
@@ -839,7 +911,7 @@ impl CatalogStore {
     ) -> Result<Registered> {
         assert_forward_path_is_not_a_synthetic_key(&entity.path)
             .map_err(CatalogError::InvalidIdentifier)?;
-        if let Some(op_seq) = self.check_version_immutable(&entity)? {
+        if let Some(op_seq) = self.check_registration(&entity)? {
             return Ok(Registered {
                 op_seq,
                 relations: 0,

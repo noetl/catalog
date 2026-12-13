@@ -110,7 +110,7 @@ pub use relation::{
     Cardinality, ForeignKey, Provenance, ReferentialAction, Relation, RelationKind,
 };
 pub use repository::{
-    CatalogError, CatalogRepository, CatalogResult, PartCounts, Registered, Ticked,
+    CatalogError, CatalogRepository, CatalogResult, PartCounts, Registered, Ticked, TypeConflict,
 };
 pub use resource_type::ResourceType;
 pub use typed::{

@@ -6,9 +6,11 @@
 //! flip it on purpose, in the same diff, rather than change the behavior silently. When
 //! one of these fails, read the comment on it before "fixing" the test.
 //!
-//! Remaining gaps in this file: `gap_cross_type_same_path_is_listed_under_both_types_and_merges`
-//! (flipped by PR 10). Flipped so far: the version-overwrite gap, now
-//! `immutability_refuses_different_content_at_same_path_and_version` (PR 9).
+//! No store gaps remain in this file. Flipped so far: the version-overwrite gap, now
+//! `immutability_refuses_different_content_at_same_path_and_version` (PR 9), and the
+//! cross-type gap (`gap_cross_type_same_path_is_listed_under_both_types_and_merges`), now
+//! `one_type_per_path_refuses_a_second_type_on_the_same_path` (PR 10). The remaining
+//! `gap_*` tests live in `catalog-api` and `catalog-extract`.
 
 use catalog_model::Entity;
 use catalog_store::{CatalogStore, StoreConfig};
@@ -77,55 +79,58 @@ fn immutability_refuses_different_content_at_same_path_and_version() {
     );
 }
 
-/// **Gap: one path can live under several resource types.** The forward key is the
-/// path alone, so registering `path@1` as a `playbook` and then `path@2` as a
-/// `credential` is accepted: the path is listed under both types, and the two
-/// registrations share one version history whose latest is the credential.
+/// **Fixed by PR 10 ("One resource type per path"); formerly
+/// `gap_cross_type_same_path_is_listed_under_both_types_and_merges`.** Registering
+/// `path@1` as a `playbook` and then `path@2` as a `credential` is refused with
+/// `already exists:` naming the path and both types: the path stays listed only as a
+/// playbook, and its version history holds only the playbook `@1`.
 ///
-/// The credential is deliberately a *new* version (`@2`, distinct content), so the only
-/// rule this test trips is one-type-per-path; version immutability (PR 9) does not
-/// apply and must not flip it.
-///
-/// FLIPPED BY PR 10 ("One resource type per path"): the second registration must be
-/// refused because the path is already recorded under another type.
+/// Before PR 10 the second registration was accepted: the path was listed under both
+/// types and the two shared one version history whose latest was the credential. The
+/// credential is deliberately a *new* version (`@2`, distinct content), so the rule this
+/// trips is one-type-per-path, not version immutability. The full matrix (archived
+/// paths, reopen, `register_from_source`, the v1.0.1 fixture, legacy mixed paths) is in
+/// `tests/one_type_per_path.rs`.
 #[test]
-fn gap_cross_type_same_path_is_listed_under_both_types_and_merges() {
+fn one_type_per_path_refuses_a_second_type_on_the_same_path() {
     let (mut s, _d) = store();
     let path = "gap/shared/path";
 
     s.register(entity("playbook", path, 1, "as a playbook"))
         .expect("register as playbook");
-    s.register(entity("credential", path, 2, "as a credential"))
-        .expect("CURRENT BEHAVIOR: the same path under a second type is accepted");
+    let err = s
+        .register(entity("credential", path, 2, "as a credential"))
+        .expect_err("the same path under a second type is refused");
+    let msg = err.to_string();
+    assert!(msg.starts_with("already exists:"), "{msg}");
+    assert!(
+        msg.contains(path) && msg.contains("playbook") && msg.contains("credential"),
+        "names the path, the recorded and the requested type: {msg}"
+    );
+    assert!(
+        !msg.contains("as a credential"),
+        "never echoes content: {msg}"
+    );
 
-    // Co-existence: the type indexes list the path under both types.
     assert_eq!(
         s.resources_of_type("playbook").expect("playbooks"),
         vec![path.to_string()],
-        "CURRENT BEHAVIOR: still listed as a playbook"
+        "still listed as a playbook"
     );
-    assert_eq!(
-        s.resources_of_type("credential").expect("credentials"),
-        vec![path.to_string()],
-        "CURRENT BEHAVIOR: also listed as a credential"
+    assert!(
+        s.resources_of_type("credential")
+            .expect("credentials")
+            .is_empty(),
+        "never listed as a credential"
     );
 
-    // Merge: the forward history is keyed by path, so both types share one version
-    // history: the playbook is @1, the credential is @2.
     let versions = s.versions(path).expect("versions");
-    assert_eq!(
-        versions.len(),
-        2,
-        "one merged version history for both types"
-    );
+    assert_eq!(versions.len(), 1, "only the playbook version is recorded");
     assert_eq!(versions[0].version, 1);
     assert_eq!(versions[0].resource_type, "playbook");
-    assert_eq!(versions[1].version, 2);
-    assert_eq!(versions[1].resource_type, "credential");
 
-    // CURRENT BEHAVIOR: the path's latest is the credential, a different type from @1.
     let latest = s.latest(path).expect("latest").expect("a latest version");
-    assert_eq!(latest.version, 2);
-    assert_eq!(latest.resource_type, "credential");
-    assert_eq!(latest.content.as_deref(), Some("as a credential"));
+    assert_eq!(latest.version, 1);
+    assert_eq!(latest.resource_type, "playbook");
+    assert_eq!(latest.content.as_deref(), Some("as a playbook"));
 }

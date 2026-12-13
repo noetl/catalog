@@ -278,10 +278,12 @@ fn a_new_version_on_the_same_path_is_still_accepted() {
     // Same content at a NEW version is also fine: immutability is per (path, version).
     s.register(entity("playbook", path, 3, "two"))
         .expect("v3, same content as v2");
-    // PR 10 (single type per path) is NOT enforced here: a new version under another
-    // type is still accepted.
-    s.register(entity("credential", path, 4, "four"))
-        .expect("v4 under a different type");
+    // Updated by PR 10 (one resource type per path): this step used to register v4 as
+    // a `credential` and expect success. A path now keeps its first type for its whole
+    // history, so v4 stays a playbook; the cross-type refusal itself is pinned in
+    // `tests/one_type_per_path.rs`.
+    s.register(entity("playbook", path, 4, "four"))
+        .expect("v4, a new version");
     let got: Vec<(u32, String)> = s
         .versions(path)
         .expect("versions")
@@ -300,11 +302,16 @@ fn a_new_version_on_the_same_path_is_still_accepted() {
 }
 
 /// **ASSUMPTION (spec-literal, §7 row 9):** `content_sha256` equality is the identity.
-/// The same `(path, version)` and hash under a different `resource_type` (or a different
-/// `entity_id`, or with the body projected away) is a no-op: the recorded entity wins and
-/// nothing about the replay is written. Cross-type refusal is PR 10's rule.
+/// The same `(path, version)` and hash with a different `entity_id`, or with the body
+/// projected away, is a **silent** no-op: the recorded entity wins and nothing about the
+/// replay is written.
+///
+/// Updated by PR 10: this test used to replay under a different `resource_type` too and
+/// expect the same no-op. One-type-per-path runs BEFORE immutability, so a cross-type
+/// replay is now refused (`already exists: resource type conflict: …`, nothing
+/// appended); only the same-type half of PR 9's assumption remains, and is pinned here.
 #[test]
-fn same_hash_with_a_different_resource_type_is_a_no_op_and_the_record_wins() {
+fn same_hash_with_a_different_entity_id_is_a_no_op_but_a_different_type_is_refused() {
     let (mut s, _d) = store();
     let mut n = 0;
     let path = "imm/retyped";
@@ -313,10 +320,21 @@ fn same_hash_with_a_different_resource_type_is_a_no_op_and_the_record_wins() {
         .expect("first");
 
     let before = probe_entity(&mut s, &mut n);
+    let mut reprojected = entity("playbook", path, 1, "body");
+    reprojected.entity_id = 99;
+    reprojected.content = None;
+    assert_eq!(s.register(reprojected).expect("no-op"), original);
     let mut retyped = entity("credential", path, 1, "body");
     retyped.entity_id = 99;
     retyped.content = None;
-    assert_eq!(s.register(retyped).expect("no-op"), original);
+    let err = s
+        .register(retyped)
+        .expect_err("cross-type replay refused (PR 10)");
+    assert!(
+        err.to_string()
+            .starts_with("already exists: resource type conflict:"),
+        "{err}"
+    );
     assert_eq!(probe_entity(&mut s, &mut n), before + PROBE_WIDTH);
 
     let v = s.versions(path).expect("versions");

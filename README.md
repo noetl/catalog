@@ -135,6 +135,13 @@ the same content is an idempotent success that returns the original `op_seq`. Th
 `(path, version)` with different content is refused with **409** `already exists:`.
 Register a new version instead. Bulk ingest does not fail on such a file: it is reported
 as a `version conflict` skip in the run's accounting and the other files are catalogued.
+A same-content replay with a different `entity_id` is a silent no-op (the recorded one
+stays).
+
+A path has **one resource type** for its whole history. Registering an existing path
+under another type is refused with **409** `already exists: resource type conflict: …`,
+even after every version was archived; bulk ingest reports such a file as a
+`type conflict` skip.
 
 ⚠ **Every read returns the full set with its count, never a page.** A paginated default
 is how a partial answer passes for a complete one. The folds behind these endpoints
