@@ -32,7 +32,9 @@ type ApiResult<T> = Result<T, (StatusCode, String)>;
 /// `already exists:` is **409 Conflict** (roadmap PR 9): re-registering an existing
 /// `(path, version)` with different content is refused by the store's immutability
 /// rule, which is a conflict with recorded state — not a malformed request, and not a
-/// store failure that a retry could fix.
+/// store failure that a retry could fix. Registering an existing path under a different
+/// resource type (roadmap PR 10, `already exists: resource type conflict: …`) is the same
+/// kind of conflict and takes the same branch.
 fn store_err(e: impl std::fmt::Display) -> (StatusCode, String) {
     let msg = e.to_string();
     let low = msg.to_lowercase();

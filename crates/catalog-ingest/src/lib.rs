@@ -66,6 +66,24 @@ pub enum SkipReason {
         /// The file the document came from.
         origin: String,
     },
+    /// The file's `metadata.path` is already recorded under a **different resource
+    /// type** (roadmap PR 10: a path has one resource type for its whole history, and
+    /// archiving its versions does not free it). The store refused it and appended
+    /// nothing. Carries the identity, the types and the file, **never** the content.
+    ///
+    /// ⚠ A skip, not a run-aborting error, for the same reason as
+    /// [`Self::VersionConflict`]. Reachable within one run (two files declaring the
+    /// same `metadata.path` with different `kind:`) and across runs.
+    TypeConflict {
+        /// `metadata.path` of the document.
+        path: String,
+        /// The lowercase `kind` of the document — the type the store refused.
+        requested: String,
+        /// Every type the store has recorded for the path (sorted, lowercase).
+        recorded: Vec<String>,
+        /// The file the document came from.
+        origin: String,
+    },
     // ⚠ There is deliberately NO `UnknownKind` arm any more. Removing the allowlist
     // made it unreachable — nothing can construct it — and an unreachable skip reason
     // is an inert series that reads 0 forever and looks healthy, which is the exact
@@ -88,6 +106,18 @@ impl std::fmt::Display for SkipReason {
                 "version conflict: {path}@{version} is already registered with different \
                  content (file {origin}); a (path, version) is immutable — bump \
                  metadata.version"
+            ),
+            Self::TypeConflict {
+                path,
+                requested,
+                recorded,
+                origin,
+            } => write!(
+                f,
+                "type conflict: {path} is recorded as resource type {} and cannot be \
+                 registered as {requested} (file {origin}); a path has one resource type \
+                 — use a different metadata.path",
+                recorded.join(", ")
             ),
         }
     }
@@ -303,12 +333,10 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
         // have needed a code change to be catalogued at all.
         //
         // Every kind is now accepted. What replaces the gate is REPORTING: a type the
-        // run has never seen is recorded in `new_types` and printed, so nothing is
-        // silently dropped AND nothing is silently invented. A typo becomes a visible
-        // new type rather than an invisible skip.
-        if !catalog_model::is_known_noetl_type(&type_name) {
-            result.new_types.insert(type_name.clone());
-        }
+        // run catalogued that is not one of noetl's is recorded in `new_types` and
+        // printed (after a successful registration, below), so nothing is silently
+        // dropped AND nothing is silently invented. A typo becomes a visible new type
+        // rather than an invisible skip.
         let path = match parsed
             .get("metadata")
             .and_then(|m| m.get("path"))
@@ -329,31 +357,6 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
             .and_then(|v| v.as_u64())
             .unwrap_or(1) as u32;
 
-        // ⚠ Declare the resource type on first use, so the two views of one state
-        // agree. Before this, ingesting 53 playbooks left `resource_type("playbook")`
-        // returning None while `resources_of_type("playbook")` returned all 53 — the
-        // CLI printed "type playbook is not declared in this store" directly above a
-        // successful listing of 53 of them. A catalogue that contradicts itself about
-        // whether a type exists is worse than one that is merely incomplete.
-        //
-        // `executable` follows `ResourceType`'s own documented split: playbook and
-        // subscription are executable. Idempotent — declaring is an append whose fold
-        // is latest-op-wins, and re-declaring the same shape is a no-op in effect.
-        if !result.by_kind.contains_key(&type_name) {
-            // ⚠ The flags come from noetl's own `noetl.resource` seed where the type is
-            // one of its six, and default to executable+catalogued otherwise. Guessing
-            // `executable: true` for `credential` would be wrong — noetl declares it
-            // `executable:false`, and the catalog should not contradict the platform
-            // about what can be executed.
-            let declared = catalog_model::noetl_resource_types()
-                .into_iter()
-                .find(|t| t.name == type_name)
-                .unwrap_or_else(|| catalog_model::ResourceType::new(&type_name, true, true));
-            store
-                .declare_type(declared)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        }
-
         let entity = Entity {
             resource_type: type_name.clone(),
             path,
@@ -370,25 +373,86 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
         // whose `metadata.version` did not is refused by the store (`AlreadyExists`,
         // nothing appended); it is recorded as a `VersionConflict` skip and the run
         // CONTINUES with the remaining files, so `scanned == registered + skipped`
-        // still holds. Any other store error still aborts the run, naming the file.
+        // still holds. A file whose `metadata.path` is already recorded under another
+        // resource type (PR 10) is likewise refused with nothing appended and recorded
+        // as a `TypeConflict` skip — checked first, because the store checks the type
+        // first. Any other store error still aborts the run, naming the file.
         let origin = doc.origin.display().to_string();
         let (conflict_path, conflict_version) = (entity.path.clone(), entity.version);
         let reg = match store.register_from_source(entity, &doc.body, at) {
             Ok(reg) => reg,
-            Err(catalog_model::CatalogError::AlreadyExists(_)) => {
-                result.skipped.push((
-                    doc.origin,
-                    SkipReason::VersionConflict {
-                        path: conflict_path,
-                        version: conflict_version,
-                        origin,
-                    },
-                ));
-                catalog_store::metrics::record_skip("version_conflict");
+            Err(e) => {
+                let (reason, label) = match (catalog_model::TypeConflict::from_error(&e), e) {
+                    (Some(c), _) => (
+                        SkipReason::TypeConflict {
+                            path: c.path,
+                            requested: type_name,
+                            recorded: c.recorded,
+                            origin,
+                        },
+                        "type_conflict",
+                    ),
+                    // ⚠ A type-conflict refusal whose message no longer parses is a
+                    // store/model contract break, not a version conflict: misreporting it
+                    // as `VersionConflict` would tell the operator to bump a version that
+                    // cannot help. Abort, naming the file.
+                    (None, catalog_model::CatalogError::AlreadyExists(msg))
+                        if msg.starts_with(catalog_model::TypeConflict::MARKER) =>
+                    {
+                        return Err(std::io::Error::other(format!(
+                            "unparseable type-conflict refusal from the store: \
+                             already exists: {msg} (file {origin})"
+                        )));
+                    }
+                    (None, catalog_model::CatalogError::AlreadyExists(_)) => (
+                        SkipReason::VersionConflict {
+                            path: conflict_path,
+                            version: conflict_version,
+                            origin,
+                        },
+                        "version_conflict",
+                    ),
+                    (None, e) => return Err(std::io::Error::other(format!("{e} (file {origin})"))),
+                };
+                result.skipped.push((doc.origin, reason));
+                catalog_store::metrics::record_skip(label);
                 continue;
             }
-            Err(e) => return Err(std::io::Error::other(format!("{e} (file {origin})"))),
         };
+
+        // ⚠ Declare the resource type on first use, so the two views of one state
+        // agree. Before this, ingesting 53 playbooks left `resource_type("playbook")`
+        // returning None while `resources_of_type("playbook")` returned all 53 — the
+        // CLI printed "type playbook is not declared in this store" directly above a
+        // successful listing of 53 of them. A catalogue that contradicts itself about
+        // whether a type exists is worse than one that is merely incomplete.
+        //
+        // ⚠ Only AFTER a successful registration (`register_from_source` does not read
+        // the c4 declaration). Declaring first appended c4 rows for a file the store
+        // then refused (`TypeConflict` / `VersionConflict`) — again on every re-run —
+        // and a refused `kind: Dashbaord` would have put `dashbaord` into the type
+        // listing with no resource of that type. A refused file appends nothing.
+        //
+        // `executable` follows `ResourceType`'s own documented split: playbook and
+        // subscription are executable. Idempotent — declaring is an append whose fold
+        // is latest-op-wins, and re-declaring the same shape is a no-op in effect.
+        if !result.by_kind.contains_key(&type_name) {
+            // ⚠ The flags come from noetl's own `noetl.resource` seed where the type is
+            // one of its six, and default to executable+catalogued otherwise. Guessing
+            // `executable: true` for `credential` would be wrong — noetl declares it
+            // `executable:false`, and the catalog should not contradict the platform
+            // about what can be executed.
+            let declared = catalog_model::noetl_resource_types()
+                .into_iter()
+                .find(|t| t.name == type_name)
+                .unwrap_or_else(|| catalog_model::ResourceType::new(&type_name, true, true));
+            store
+                .declare_type(declared)
+                .map_err(|e| std::io::Error::other(format!("{e} (file {origin})")))?;
+        }
+        if !catalog_model::is_known_noetl_type(&type_name) {
+            result.new_types.insert(type_name.clone());
+        }
         result.registered += 1;
         result.relations += reg.relations;
         result.attributes += reg.attributes;

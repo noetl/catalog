@@ -958,6 +958,89 @@ async fn a_replayed_object_is_idempotent_and_a_changed_one_is_409() {
     assert_eq!(st, StatusCode::OK, "{b}");
 }
 
+// ===========================================================================
+// One resource type per path (roadmap PR 10), over HTTP
+// ===========================================================================
+
+/// `POST /api/catalog/objects` for an existing path under a **different** type is
+/// **409**, with and without extraction, for a new version and for a same-body replay
+/// of a recorded version; the body names the path and types and never echoes content.
+/// The type is compared after the route's trim+lowercase, so ` Playbook ` is the same
+/// type. A same-type new version is still 200, and nothing of a refusal is visible.
+#[tokio::test]
+async fn an_existing_path_under_another_type_is_409() {
+    let Api { app, _dir } = api();
+    let body = |rt: &str, version: u32, content: &str, extract: bool| {
+        serde_json::json!({
+            "resource_type": rt,
+            "path": "one/type/obj",
+            "version": version,
+            "content": content,
+            "extract": extract,
+        })
+    };
+    let src =
+        "workflow:\n  - step: s\n    tool:\n      kind: playbook\n      path: one/type/child\n";
+    let (st, first) = call(
+        &app,
+        post_auth("/api/catalog/objects", body("playbook", 1, src, true)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+
+    for extract in [false, true] {
+        for (version, content) in [(2, "secret: hunter2\n"), (1, src)] {
+            let (st, b) = call(
+                &app,
+                post_auth(
+                    "/api/catalog/objects",
+                    body("Credential", version, content, extract),
+                ),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::CONFLICT,
+                "extract={extract} v{version}: {b}"
+            );
+            let msg = b.as_str().unwrap_or_default();
+            assert!(
+                msg.starts_with("already exists: resource type conflict:"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains("one/type/obj")
+                    && msg.contains("\"playbook\"")
+                    && msg.contains("\"credential\""),
+                "names the path and both types: {msg}"
+            );
+            assert!(
+                !msg.contains("hunter2") && !msg.contains("step: s"),
+                "never echoes content: {msg}"
+            );
+        }
+    }
+
+    let (_, creds) = call(&app, get("/api/catalog/objects?type=credential")).await;
+    assert_eq!(creds["count"], 0, "{creds}");
+    let (_, edges) = call(&app, get("/api/catalog/relations/one/type/obj")).await;
+    assert_eq!(edges["count"], 1, "a refusal appends no edge: {edges}");
+
+    // Same type (after the route's normalisation), new version: still 200.
+    let (st, b) = call(
+        &app,
+        post_auth(
+            "/api/catalog/objects",
+            body(" Playbook ", 2, "v: 2\n", false),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let (_, obj) = call(&app, get("/api/catalog/objects/one/type/obj")).await;
+    assert_eq!(obj["versions"].as_array().map(Vec::len), Some(2), "{obj}");
+    assert_eq!(obj["latest"]["resource_type"], "playbook", "{obj}");
+}
+
 /// The `c2` reverse-key guard is reachable from the v1 relation routes: an endpoint in
 /// the `\u{1}to/` key space is a 400 and nothing is written.
 #[tokio::test]

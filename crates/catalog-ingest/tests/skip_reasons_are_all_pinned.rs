@@ -22,6 +22,7 @@ fn label_of(r: &SkipReason) -> &'static str {
         SkipReason::NoKind => "no_kind",
         SkipReason::NoMetadataPath => "no_metadata_path",
         SkipReason::VersionConflict { .. } => "version_conflict",
+        SkipReason::TypeConflict { .. } => "type_conflict",
     }
 }
 
@@ -57,6 +58,12 @@ fn every_skip_reason_arm_is_pinned_and_every_pin_is_reachable() {
         SkipReason::VersionConflict {
             path: "a/b".into(),
             version: 1,
+            origin: "x.yaml".into(),
+        },
+        SkipReason::TypeConflict {
+            path: "a/b".into(),
+            requested: "credential".into(),
+            recorded: vec!["playbook".into()],
             origin: "x.yaml".into(),
         },
     ];
@@ -132,6 +139,13 @@ fn every_pinned_reason_is_reachable_from_a_real_ingestion() {
         "pb/conflict.yaml",
         "kind: Playbook\nmetadata:\n  path: conflict/pb\nchanged: true\n",
     );
+    // `type_conflict` (PR 10): `conflict/pb` is recorded as a playbook, so a document
+    // declaring the same path under another kind is refused.
+    write(
+        &src,
+        "pb/type_conflict.yaml",
+        "kind: Credential\nmetadata:\n  path: conflict/pb\n  version: 2\n",
+    );
     let res = ingest(&mut store, &Source::Dir(src), "pb", 2).expect("ingest");
     println!("{}", res.summary());
     assert!(res.accounts_for_every_file());
@@ -141,7 +155,7 @@ fn every_pinned_reason_is_reachable_from_a_real_ingestion() {
         res.skipped.iter().map(|(_, r)| label_of(r)).collect();
     println!("reasons a real ingestion produced: {produced:?}");
     assert_eq!(
-        res.scanned, 4,
+        res.scanned, 5,
         "the fixture must contain exactly one document per reason"
     );
     for l in metrics::SKIP_REASONS {

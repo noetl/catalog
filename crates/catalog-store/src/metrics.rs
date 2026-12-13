@@ -43,11 +43,12 @@ pub const INGEST_OUTCOMES: [&str; 3] = ["scanned", "registered", "skipped"];
 
 /// Why a document was skipped. A **closed** set — it mirrors `catalog_ingest::SkipReason`
 /// arm for arm, and `every_skip_reason_arm_is_pinned` fails if the two drift.
-pub const SKIP_REASONS: [&str; 4] = [
+pub const SKIP_REASONS: [&str; 5] = [
     "unparseable",
     "no_kind",
     "no_metadata_path",
     "version_conflict",
+    "type_conflict",
 ];
 
 // ⚠ `unknown_kind` was removed together with the kind allowlist. With every kind

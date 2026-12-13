@@ -93,7 +93,9 @@ Three reverse indexes and one type registry live *inside* the existing datasets 
 A forward write whose path intrudes on a synthetic key is **refused**:
 - entity registration calls `assert_forward_path_is_not_a_synthetic_key`;
 - attribute writes call `assert_forward_path_is_not_a_reverse_key`;
-- since roadmap PR 9, `assert_relation` and `retract_relation` call `assert_relation_endpoints_are_not_reverse_keys`. It refuses a `from_path` **or** `to_path` that begins with `\u{1}to/`, with `invalid identifier:` (HTTP 400), before any row is appended. `to_path` is checked because the reverse row is keyed `\u{1}to/<to_path>`, so a sentinel target would create a nested synthetic key. An extracted edge that fails this check is dropped (not counted) by `register_from_source`, because extraction never gates a registration. Each reverse row carries a `live` flag (a tombstone); without it an unset/archive would leave the resource in the reverse answer forever. `partition()` is derived from `index_key()`, never from the path. Synthetic rows are excluded from a forward fold's *input*, not its output — otherwise a reverse attribute row would shadow a real attribute, or a type row with `version: 0` would invent a phantom version.
+- since roadmap PR 9, `assert_relation` and `retract_relation` call `assert_relation_endpoints_are_not_reverse_keys`. It refuses a `from_path` **or** `to_path` that begins with `\u{1}to/`, with `invalid identifier:` (HTTP 400), before any row is appended. `to_path` is checked because the reverse row is keyed `\u{1}to/<to_path>`, so a sentinel target would create a nested synthetic key. An extracted edge that fails this check is dropped (not counted) by `register_from_source`, because extraction never gates a registration.
+
+Each reverse row carries a `live` flag (a tombstone); without it an unset/archive would leave the resource in the reverse answer forever. `partition()` is derived from `index_key()`, never from the path. Synthetic rows are excluded from a forward fold's *input*, not its output — otherwise a reverse attribute row would shadow a real attribute, or a type row with `version: 0` would invent a phantom version.
 
 ### Version immutability (roadmap PR 9)
 
@@ -103,7 +105,16 @@ A forward write whose path intrudes on a synthetic key is **refused**:
 - **Ingest:** a different hash is not a run failure. `catalog-ingest` records it as a `SkipReason::VersionConflict` (`path@version` + file, never content) and continues, so the accounting still balances.
 - **Not healed by a replay:** a registration that crashed after its forward row (type-index row or extraction rows missing) stays half-written under a same-hash replay. Archive + restore re-append the type-index row; general repair is deferred to the `tick()` repair pass (design §3.4).
 
-"Existing" is the latest `Registered` op for that version, folded per version, never `.last()` and never `versions()`, which drops archived and restored versions. **Archived versions count**: archiving never frees a version, and a same-hash replay does not restore it. ASSUMPTION (spec-literal): hash equality alone is the identity, so a same-hash replay under a different `resource_type` is a no-op and the recorded entity wins. Single type per path is PR 10. No persisted format changed.
+"Existing" is the latest `Registered` op for that version, folded per version, never `.last()` and never `versions()`, which drops archived and restored versions. **Archived versions count**: archiving never frees a version, and a same-hash replay does not restore it. ASSUMPTION (spec-literal): hash equality alone is the identity, so a same-hash replay with a different `entity_id` (or with the content projected away) is a **silent** no-op and the recorded entity wins. A same-hash replay under a different `resource_type` is refused by the PR 10 rule below, which runs first. No persisted format changed.
+
+### One resource type per path (roadmap PR 10)
+
+`register` / `register_from_source` refuse a path under any `resource_type` other than the one recorded for it, **before** the immutability check, appending nothing to any dataset:
+- **Recorded** means the types on every `Registered` op ever written for the path: all versions, archived or restored, and every historical op of a version. Not `versions()`/`latest()` and not the `\u{1}type/<kind>` rows, so archiving every version never frees a path, and no lifecycle state can.
+- **Canonical form:** lowercase (`str::to_lowercase`, the normalisation `type_key` uses), not trimmed. `Playbook` and `playbook` are one type.
+- **Error:** `already exists: resource type conflict: path "<path>" is recorded as resource type(s) ["<t>"]; refusing to register it as "<requested>" …` (HTTP 409), built and parsed by `catalog_model::TypeConflict`; still `CatalogError::AlreadyExists`, so no variant was added. Never carries content.
+- **Ingest:** a `SkipReason::TypeConflict` (path, requested type, recorded types, file) and the run continues.
+- **Legacy stores:** nothing is rewritten and reads are unchanged. ASSUMPTION (spec-literal "every type ever registered"): a pre-PR-10 path already recorded under two types is frozen for new registrations of any type; archive and restore of its versions still work.
 
 ### The fold trap (this is already written; do not regress it)
 
