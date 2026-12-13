@@ -40,9 +40,18 @@
 //! (§2.3). [`typed`] holds the typed facades — [`PlaybookVersion`], [`ToolDef`],
 //! [`WasmModule`], [`Bundle`], [`PublisherKey`], [`TrustPolicy`] — each convertible
 //! to and from the generic [`Parts`] (§2.1, §2.4, §2.5, §2.8). Both are pure and
-//! in-memory: `meta` and `lifecycle` ride next to the entity in [`Parts`] until
-//! PR 11 adds `Entity.meta` and the lifecycle op, and nothing verifies a
-//! signature or loads trust configuration (PR 18).
+//! in-memory, and nothing verifies a signature or loads trust configuration (PR 18).
+//!
+//! # `Entity.meta` and the lifecycle op (reader release, PR 11)
+//!
+//! [`Entity::meta`], [`ops::EntityOpKind::Lifecycle`] and the optional
+//! `EntityOp.actor` / `AttributeOp.actor` envelope fields are **deserializable**
+//! from this release on (release N of §3.5); the store refuses to write them unless
+//! `CATALOG_V2_WRITES=on`. [`RevisionView`] ([`revision`]) is the pure, read-time
+//! v2 view of one revision: folded lifecycle (no lifecycle op upcasts to
+//! `Published`), a distinct `archived` flag, and the canonical digest with its
+//! [`DigestStatus`]. [`Parts`] still carries `meta` and `lifecycle` next to the
+//! entity: moving `meta` into the entity on publish is PR 12.
 //!
 //! # Dependencies and the v2 relation variants (reader-only)
 //!
@@ -86,6 +95,7 @@ pub mod noetl_types;
 pub mod ops;
 pub mod pointer;
 pub mod repository;
+pub mod revision;
 pub mod typed;
 
 pub use attribute::{Attribute, AttributeValue};
@@ -113,6 +123,7 @@ pub use repository::{
     CatalogError, CatalogRepository, CatalogResult, PartCounts, Registered, Ticked, TypeConflict,
 };
 pub use resource_type::ResourceType;
+pub use revision::{DigestStatus, RevisionView};
 pub use typed::{
     Bundle, LockVersion, ModelError, Parts, PlaybookVersion, PublisherId, PublisherKey, ToolDef,
     TrustPolicy, WasmModule,

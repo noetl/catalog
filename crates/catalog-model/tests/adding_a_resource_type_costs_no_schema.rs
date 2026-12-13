@@ -77,6 +77,7 @@ fn a_brand_new_resource_type_needs_no_new_storage_shape() {
         content: None,
         content_sha256: "c".repeat(64),
         archived_at: None,
+        meta: None,
     };
 
     // Two attributes on one entity — the shape a latest-wins fold would silently

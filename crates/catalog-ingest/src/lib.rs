@@ -365,6 +365,7 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
             content: Some(doc.body.clone()),
             content_sha256: sha256_hex(doc.body.as_bytes()),
             archived_at: None,
+            meta: None,
         };
         // ⚠ Re-running ingest over unchanged files is idempotent: the store treats the
         // same `(path, version)` + same `content_sha256` as a no-op (PR 9) and reports

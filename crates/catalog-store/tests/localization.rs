@@ -52,6 +52,7 @@ fn ent(path: &str) -> Entity {
         content: None,
         content_sha256: "0".repeat(64),
         archived_at: None,
+        meta: None,
     }
 }
 fn txt(s: &str) -> AttributeValue {

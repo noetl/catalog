@@ -246,6 +246,7 @@ pub async fn register_object(
         content_sha256: catalog_ingest::sha256_hex(body.as_bytes()),
         content: req.content,
         archived_at: None,
+        meta: None,
     };
     let mut s = lock(&state)?;
     if req.extract && !body.is_empty() {

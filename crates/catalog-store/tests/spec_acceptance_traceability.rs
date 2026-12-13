@@ -330,6 +330,7 @@ fn ac9_identity_survives_when_content_is_projected_away() {
             content: Some(body.to_string()),
             content_sha256: "f".repeat(64),
             archived_at: None,
+            meta: None,
         })
         .expect("reg");
     // And one with content already projected away, which is what a listing stores.
@@ -342,6 +343,7 @@ fn ac9_identity_survives_when_content_is_projected_away() {
             content: None,
             content_sha256: "e".repeat(64),
             archived_at: None,
+            meta: None,
         })
         .expect("reg");
 

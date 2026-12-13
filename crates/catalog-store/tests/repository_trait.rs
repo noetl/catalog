@@ -22,6 +22,7 @@ fn entity(path: &str, version: u32) -> Entity {
         content: None,
         content_sha256: "0".repeat(64),
         archived_at: None,
+        meta: None,
     }
 }
 

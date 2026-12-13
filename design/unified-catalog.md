@@ -155,7 +155,17 @@ pub enum Lifecycle { Draft, Published, Deprecated { replacement: Option<CatalogR
 - `Yanked` is **terminal**: no lifecycle transition leaves it, and no op undoes it. A yanked version that must come back is republished as a new revision.
 - `Archived` remains the legacy soft-delete. It is **not** a `Lifecycle` state and is never shown as `Yanked`: v2 views display it as a distinct `archived: true` flag (with `archived_at`) next to the revision's lifecycle. Unlike a yanked revision, an archived revision is not resolvable by any selector (§2.2). The legacy `Restored` op applies **only** to legacy archives (a v1 `Archived` record); it never reverses a `Lifecycle{Yanked}` op, and the store refuses `Restored` on a revision whose latest lifecycle op is `Yanked`.
 
-**PR 5 implementation note.** Until PR 11, `VersionMeta` and `Lifecycle` are not inside `Entity`: `typed::Parts` carries them next to the entity (`Parts { entity, attributes, relations, meta, lifecycle }`) and nothing persists them. Self-transitions (including `Deprecated → Deprecated` with a new replacement) are refused; `VersionMeta` refuses unknown fields, accepts any lowercase `type/subtype` media type without parameters (each facade pins its own `application/vnd.noetl.*` type) and accepts only the four `source` forms above.
+**PR 5 implementation note.** Self-transitions (including `Deprecated → Deprecated` with a new replacement) are refused. `VersionMeta` refuses unknown fields, accepts any lowercase `type/subtype` media type without parameters (each facade pins its own `application/vnd.noetl.*` type), and accepts only the four `source` forms above.
+
+*As built (PR 11):*
+- **Persisted shapes (readable from release N).** `Entity.meta` is `#[serde(default, skip_serializing_if)]` and is the last field of `Entity`. The lifecycle op is `EntityOpKind::Lifecycle { to, at, reason, actor }`:
+  - `to` uses `Lifecycle`'s validated serde, so an empty yank reason does not read;
+  - `reason` is omitted when `None`;
+  - `actor` is inline and the envelope is absent.
+- **Writing them.** The store writes either only with `CATALOG_V2_WRITES=on` (§3.5).
+- **The typed facades are unchanged.** `typed::Parts` still carries `meta` and `lifecycle` next to the entity, and `to_parts` leaves `entity.meta` `None`. Copying them into the entity (and recording an initial lifecycle) is PR 12's `publish()`. Until then `Draft` cannot be reached through the store: every revision starts `Published` (the upcast) and `Published → Draft` is illegal.
+- **v2 views.** `catalog_model::RevisionView` is the read-time v2 view of one revision. It shows the folded lifecycle next to a distinct `archived`/`archived_at` flag, never as `Yanked`.
+- **Independent axes (ASSUMPTION).** Archive and lifecycle are independent: an archived revision may change lifecycle, and archive/restore never reset it. The `Restored`-on-yanked refusal above is **not** built yet (PR 12).
 
 ### 2.4 Playbooks and their execution contract
 
@@ -530,6 +540,25 @@ Closure sizes are small: about 1,600 resources are expected (comment in `store.r
   - **Earlier reader step (Phase 1 release, PR 6):** the relation/provenance reader types ship first: `RelationKind::{DependsOn, Produces, Consumes}`, `Provenance::Resolved` and the optional `RelationOp.actor` envelope field (§2.1) become deserializable, and the store refuses to write them unless `CATALOG_V2_WRITES=on`. Phase 1 itself does not require that release to have reached every environment.
     - *As built (PR 6):* the gate sits at the single c2 append point and runs before any row is written, so a refusal leaves neither a forward nor a reverse row. It refuses an `Asserted` record with a v2 kind or `Resolved` provenance, and any record with an envelope `actor`. The error is `invalid identifier: v2 write refused: …` (HTTP 400 via `catalog-api`). `Retracted` and `ReverseEdge` rows are **not** gated: they carry the kind as a plain string, so v1 can read them for any label, and retracting a v2 edge keeps the reverse index consistent. Only the exact value `on` enables writes, and `StoreConfig::with_v2_writes` overrides the environment. The v1 HTTP relation routes accept only v1 kinds.
   - **Release N (Phase 2a reader, PR 11):** adds the remaining reader types: `Entity.meta` with `#[serde(default)]`, `EntityOpKind::Lifecycle` and the optional `EntityOp.actor` / `AttributeOp.actor` envelope fields. Writes stay disabled behind `CATALOG_V2_WRITES=off`. Release N is the **first release that can read every persisted v2 variant**, and the Phase 2a exit criterion (§7) requires it to have run in every environment that shares the store root. So release N is the first point at which reading persisted v2 records is guaranteed everywhere, and it is the rollback floor once v2 writes are on.
+    - *As built (PR 11):*
+      - **The gate.** The PR 6 gate now covers c1 and c3. Every c1 row goes through one append point (`append_entity`) and every c3 row through another (`append_attribute`). Each refuses, unless v2 writes are on, a record that a v1.0.x reader rejects (`EntityOp::is_v2` / `AttributeOp::is_v2`): a `Registered` entity with `meta`, a `Lifecycle` op, or any envelope `actor`. The error and status are the same as PR 6's (`invalid identifier: v2 write refused: …`, 400). PR 6's c2 semantics are unchanged.
+      - **Registrations.** `register` / `register_from_source` refuse a meta-carrying entity before the PR 10/PR 9 checks and before any row, so nothing is appended to c1–c4.
+      - **With the gate on:**
+        - `meta` must pass `VersionMeta::validate`.
+        - No `\u{1}digest`/`\u{1}semver` row is written and no revision is allocated (PR 12).
+        - **ASSUMPTION:** the PR 9 identity stays `content_sha256`, so a same-hash replay with a different `meta` is a no-op and the recorded entity wins.
+      - **`CatalogStore::transition_lifecycle(path, version, to, reason, actor, at)`** checks, in order:
+        1. the gate;
+        2. the inputs (`invalid identifier:`): actor non-empty after trimming and bounded; reason non-blank when given; `at` not negative; `to` valid;
+        3. existence: any `Registered` op for `(path, version)`, archived or not, else `not found:`;
+        4. `Lifecycle::transition` from the folded state (`Published` when there is no op), else `invalid state:`. `catalog-api` maps that to 500 today; this PR adds no route, and PR 20 must map it to 409.
+
+        `at` is caller-supplied, as for `archive`, because the store has no clock.
+      - **Fold rules.** The v1 folds ignore lifecycle ops, and every `match` on `EntityOpKind` names the variant explicitly. `versions()` drops lifecycle ops from its fold input; otherwise a lifecycle op would become a version's latest op and hide the entity. `latest()`, the PR 9/PR 10 checks, `refresh_type_index` and the type listing never treat a lifecycle op as a registration or an archive. A yank therefore never frees a `(path, version)` or a path's type.
+      - **v1 reads unchanged (ASSUMPTION).** v1 reads and the v1 HTTP routes are unchanged by lifecycle in this release, so a yanked revision still appears in them. Lifecycle-aware selection is PR 19's resolve.
+      - **v2 reads.** `CatalogStore::revisions(path)` / `revision(path, version)` return `RevisionView`s, archived revisions included and sorted by version. They are folded per version, not `.last()`, and read whatever the gate says.
+      - **Upcast.** No lifecycle op means `Published`. The digest comes from `meta` (`digest_status: "meta"`), else is computed from `content` (`"computed"`), else is absent (`"legacy-raw-only"`). Content that `canonical_digest` refuses, i.e. anything that is not one YAML document, is also `"legacy-raw-only"`: a second digest definition is never invented.
+      - **Tests.** The frozen v1.0.1 fixture reopens and folds identically, and every revision upcasts to `Published` (`tests/v1_0_1_fixture_upcast.rs`). `tests/v1_reader_rejects_v2_records.rs` now also holds the verbatim v1.0.1 c1/c3 shapes and shows each new record rejected.
   - **Release N+1 (Phase 2b writer):** flips the default only after N has run in every environment that shares the store root.
 - **Upcasting is read-time only.** v1.0.x `Registered` records without `meta` are presented in v2 views as `Lifecycle::Published`, with `canonical_digest` computed lazily from `content` when present. Otherwise the digest is absent and marked `digest_status: "legacy-raw-only"`. Nothing is rewritten in place, so the log stays append-only.
 - Tests: a frozen v1.0.1 store fixture (produced in the style of `tests/reopen_durability.rs`) must reopen and fold identically under every new release. A "v1 reader rejects v2 record" test documents the rollback limit explicitly.

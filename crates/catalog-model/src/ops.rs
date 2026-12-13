@@ -12,6 +12,7 @@
 //! them (dataset names, index keys, key prefixes, partitioning) stays in that backend:
 //! for EHDB, `catalog_store::datasets`.
 
+use crate::lifecycle::Lifecycle;
 use crate::{Attribute, Entity, EntityRef, Relation, ResourceType};
 use serde::{Deserialize, Serialize};
 
@@ -21,9 +22,10 @@ use serde::{Deserialize, Serialize};
 
 /// What happened to one catalogued entity.
 ///
-/// The three variants are the event vocabulary the shadow catalog log in
-/// `noetl/server` already writes — `catalog.registered` / `.archived` /
-/// `.restored`. Inherited deliberately rather than reinvented.
+/// `Registered` / `Archived` / `Restored` are the event vocabulary the shadow catalog
+/// log in `noetl/server` already writes — `catalog.registered` / `.archived` /
+/// `.restored`. Inherited deliberately rather than reinvented. `Lifecycle` is the one
+/// v2 op (design/unified-catalog.md §2.1, roadmap PR 11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EntityOpKind {
@@ -54,6 +56,33 @@ pub enum EntityOpKind {
         /// the listing. Without it the listing would only grow.
         live: bool,
     },
+    /// **v2: a lifecycle transition of one revision** (`catalog.version.lifecycle_changed`,
+    /// §2.1, §3.2). The only definition of this op.
+    ///
+    /// Wire shape (internally tagged like its siblings):
+    /// `{"op":"lifecycle","to":{"state":"yanked","reason":"cve"},"at":1700000000000000,"reason":"cve","actor":"token:admin"}`.
+    ///
+    /// * `to` deserializes through [`Lifecycle`]'s validated serde, so a yank with an
+    ///   empty reason does not read.
+    /// * `at` is epoch micros UTC, the op's own timestamp (as `Archived { at }`).
+    /// * `reason` is **omitted when `None`** (`skip_serializing_if`) and defaults when
+    ///   absent, like every other optional field in these records. It is the
+    ///   operator's free-text note for the change; `Yanked { reason }` carries the
+    ///   yank's own reason inside `to` as well (the two may differ, §3.2).
+    /// * `actor` is **inline and required**: a lifecycle op is v2-only, and §2.1 puts
+    ///   its actor in its own payload and leaves the [`EntityOp::actor`] envelope
+    ///   absent ("every v2 op carries actor in exactly one place").
+    ///
+    /// ⚠ Not a [`Self::Registered`] record: it never changes the entity, its type or
+    /// its content, so the v1 folds (`versions()`, `latest()`, the PR 9 / PR 10
+    /// checks, the type index) skip it. A v1.0.x binary cannot read it at all.
+    Lifecycle {
+        to: Lifecycle,
+        at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        actor: String,
+    },
 }
 
 impl EntityOpKind {
@@ -61,10 +90,30 @@ impl EntityOpKind {
     pub fn is_type_index(&self) -> bool {
         matches!(self, Self::TypeIndex { .. })
     }
+
+    /// Whether this is a lifecycle op.
+    pub fn is_lifecycle(&self) -> bool {
+        matches!(self, Self::Lifecycle { .. })
+    }
+
+    /// Whether a v1.0.x reader would reject this payload: a `Lifecycle` op, or a
+    /// `Registered` entity carrying `meta`. (The envelope `actor` is checked by
+    /// [`EntityOp::is_v2`].)
+    pub fn is_v2(&self) -> bool {
+        match self {
+            Self::Registered(e) => e.is_v2(),
+            Self::Lifecycle { .. } => true,
+            Self::Archived { .. } | Self::Restored | Self::TypeIndex { .. } => false,
+        }
+    }
 }
 
+/// ⚠ Deserializes through [`EntityOpWire`] (same fields, same
+/// `deny_unknown_fields`, so every valid record reads exactly as before), which
+/// refuses a `Lifecycle` op that **also** carries an envelope `actor` (§2.1: "every
+/// v2 op carries actor in exactly one place").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "EntityOpWire")]
 pub struct EntityOp {
     pub op_seq: u64,
     /// Index + partition dimension.
@@ -74,6 +123,65 @@ pub struct EntityOp {
     /// `catalog_store::fold_latest_by`.
     pub version: u32,
     pub op: EntityOpKind,
+    /// **v2 audit envelope** (§2.1): who wrote this op, from `X-NoETL-Actor`.
+    ///
+    /// ⚠⚠ Absent on the wire when `None`, and v1 writes always leave it `None`, so a
+    /// v1 record is byte-identical to what v1.0.1 wrote. A record carrying it is
+    /// unreadable by a v1.0.x binary, so the store refuses to write `Some` unless
+    /// `CATALOG_V2_WRITES=on`. A [`EntityOpKind::Lifecycle`] op carries its actor
+    /// inline and leaves this `None`. Mirrors [`RelationOp::actor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+impl EntityOp {
+    /// Whether a v1.0.x reader would **reject** this record: it carries an envelope
+    /// `actor`, registers an entity with `meta`, or is a `Lifecycle` op. Mirrors
+    /// [`RelationOp::is_v2`]; the store's c1 write gate keys on it.
+    pub fn is_v2(&self) -> bool {
+        self.actor.is_some() || self.op.is_v2()
+    }
+
+    /// `Err` when the actor is in two places: a `Lifecycle` op (actor inline) that
+    /// also carries the envelope `actor` (§2.1). Enforced on deserialize and by the
+    /// store's c1 append.
+    pub fn check_actor_placement(&self) -> Result<(), &'static str> {
+        if self.op.is_lifecycle() && self.actor.is_some() {
+            return Err(
+                "a lifecycle op carries its actor inline; the envelope `actor` must be absent",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The wire shape of [`EntityOp`], field for field; validated into it by
+/// [`EntityOp::check_actor_placement`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntityOpWire {
+    op_seq: u64,
+    path: String,
+    version: u32,
+    op: EntityOpKind,
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+impl TryFrom<EntityOpWire> for EntityOp {
+    type Error = &'static str;
+
+    fn try_from(w: EntityOpWire) -> Result<Self, Self::Error> {
+        let op = EntityOp {
+            op_seq: w.op_seq,
+            path: w.path,
+            version: w.version,
+            op: w.op,
+            actor: w.actor,
+        };
+        op.check_actor_placement()?;
+        Ok(op)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +280,19 @@ pub struct AttributeOp {
     /// this field is the *answer* the reverse query returns.
     pub path: String,
     pub op: AttributeOpKind,
+    /// **v2 audit envelope** (§2.1), as [`EntityOp::actor`] and [`RelationOp::actor`]:
+    /// absent on the wire when `None` (every v1 write), refused by the store unless
+    /// `CATALOG_V2_WRITES=on` when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+impl AttributeOp {
+    /// Whether a v1.0.x reader would **reject** this record. `AttributeOpKind` gained
+    /// no v2 variant, so only the envelope `actor` makes a c3 record v2.
+    pub fn is_v2(&self) -> bool {
+        self.actor.is_some()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -349,5 +470,29 @@ mod tests {
         assert_eq!(op.name(), "some-backend-key");
         assert_eq!(op.lang(), None);
         assert!(op.is_reverse());
+    }
+
+    const LIFECYCLE: &str = r#"{"op_seq":1,"path":"a/b","version":1,"op":{"op":"lifecycle","to":{"state":"published"},"at":1,"actor":"token:admin"}"#;
+
+    #[test]
+    fn a_lifecycle_op_with_an_envelope_actor_does_not_deserialize() {
+        let ok: EntityOp = serde_json::from_str(&format!("{LIFECYCLE}}}")).expect("valid");
+        assert_eq!(ok.actor, None);
+        // Valid records round-trip byte-for-byte through the wire struct.
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap(),
+            format!("{LIFECYCLE}}}")
+        );
+        let err = serde_json::from_str::<EntityOp>(&format!(r#"{LIFECYCLE},"actor":"token:x"}}"#))
+            .expect_err("actor in two places");
+        assert!(err.to_string().contains("envelope `actor`"), "{err}");
+        // deny_unknown_fields is kept.
+        assert!(serde_json::from_str::<EntityOp>(&format!(r#"{LIFECYCLE},"x":1}}"#)).is_err());
+        // A v1 payload with an envelope actor still reads.
+        let archived: EntityOp = serde_json::from_str(
+            r#"{"op_seq":1,"path":"a/b","version":1,"op":{"op":"archived","at":1},"actor":"token:x"}"#,
+        )
+        .expect("v1 op + envelope");
+        assert_eq!(archived.actor.as_deref(), Some("token:x"));
     }
 }

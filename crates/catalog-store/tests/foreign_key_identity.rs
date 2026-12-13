@@ -28,6 +28,7 @@ fn ent(rt: &str, path: &str) -> Entity {
         content: None,
         content_sha256: "0".repeat(64),
         archived_at: None,
+        meta: None,
     }
 }
 fn eref(rt: &str, p: &str) -> EntityRef {

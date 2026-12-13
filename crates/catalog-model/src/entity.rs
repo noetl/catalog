@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::lifecycle::VersionMeta;
+
 /// A pointer to a catalogued entity.
 ///
 /// Used by relations and by `AttributeValue::Ref`. Carries the version, because a
@@ -102,12 +104,35 @@ pub struct Entity {
     /// That is the semantics the current server already implements, kept here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<i64>,
+
+    /// **v2 version metadata** (design/unified-catalog.md §2.1, §2.3; roadmap PR 11).
+    ///
+    /// ⚠⚠ Absent on the wire when `None` (`skip_serializing_if`) and defaulted when
+    /// absent (`default`), so a v1 entity — every entity v1.0.x wrote, and every
+    /// entity a v1 write path builds today — encodes **byte-identically** to what
+    /// v1.0.1 wrote, and a v1.0.x record reads back with `meta: None`. A record that
+    /// carries it is unreadable by a v1.0.x binary (`deny_unknown_fields`), so the
+    /// store refuses to write `Some` unless `CATALOG_V2_WRITES=on` (§3.5).
+    ///
+    /// `None` is **not** "unknown lifecycle": a v1 record is upcast at read time to
+    /// `Lifecycle::Published` with a lazily computed digest
+    /// ([`crate::revision::RevisionView`]); nothing is rewritten.
+    ///
+    /// Last in the struct so the field order of every v1 field is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<VersionMeta>,
 }
 
 impl Entity {
     /// Whether this entity is soft-deleted.
     pub fn is_archived(&self) -> bool {
         self.archived_at.is_some()
+    }
+
+    /// Whether a v1.0.x reader would **reject** this entity: it carries
+    /// [`Entity::meta`]. Mirrors [`crate::Relation::is_v2`].
+    pub fn is_v2(&self) -> bool {
+        self.meta.is_some()
     }
 
     /// A pinned reference to this exact entity.
@@ -129,7 +154,51 @@ mod tests {
             content: None,
             content_sha256: "a".repeat(64),
             archived_at: None,
+            meta: None,
         }
+    }
+
+    /// The exact bytes v1.0.1 wrote for this entity (its serde shape had no `meta`).
+    const V1_BYTES: &str = r#"{"resource_type":"playbook","path":"muno/playbooks/itinerary-planner","version":1,"entity_id":7,"content_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+
+    #[test]
+    fn an_entity_without_meta_is_byte_identical_to_v1_and_reads_back_without_it() {
+        let e = entity(1);
+        assert!(!e.is_v2());
+        assert_eq!(serde_json::to_string(&e).unwrap(), V1_BYTES);
+        let back: Entity = serde_json::from_str(V1_BYTES).unwrap();
+        assert_eq!(back, e);
+        assert_eq!(back.meta, None);
+        // An explicit null reads as None and re-encodes without the field.
+        let with_null = V1_BYTES.replace('}', r#","meta":null}"#);
+        let back: Entity = serde_json::from_str(&with_null).unwrap();
+        assert_eq!(serde_json::to_string(&back).unwrap(), V1_BYTES);
+    }
+
+    #[test]
+    fn an_entity_with_meta_round_trips_and_is_v2() {
+        let mut e = entity(2);
+        e.meta = Some(VersionMeta::new(
+            crate::Digest::sha256(b"x"),
+            crate::lifecycle::MEDIA_TYPE_PLAYBOOK,
+        ));
+        assert!(e.is_v2());
+        let bytes = serde_json::to_string(&e).unwrap();
+        assert!(bytes.ends_with(r#""media_type":"application/vnd.noetl.playbook+yaml"}}"#));
+        let back: Entity = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn unknown_entity_fields_are_still_refused() {
+        let bad = V1_BYTES.replace('}', r#","metadata":{}}"#);
+        assert!(serde_json::from_str::<Entity>(&bad).is_err());
+        // …and an invalid meta does not deserialize (VersionMeta validates on read).
+        let bad_meta = V1_BYTES.replace(
+            '}',
+            r#","meta":{"canonical_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","media_type":"Not/A Type"}}"#,
+        );
+        assert!(serde_json::from_str::<Entity>(&bad_meta).is_err());
     }
 
     /// Acceptance criterion AC6 in `design/catalog-model.md`.

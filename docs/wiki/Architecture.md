@@ -40,6 +40,21 @@ ResourceType  ──<  Entity  >──  Attribute
 
 **v2 relation variants (reader-only).** From the release after v1.2.0 (roadmap PR 6), `catalog-model` can also *read* `RelationKind::DependsOn(DependencySpec)` (payload in `catalog_model::deps`), `RelationKind::Produces` / `Consumes`, `Provenance::Resolved { at, lock }` (not evidence of execution) and an optional `actor` field on the c2 `RelationOp` envelope. `CatalogStore` refuses to **write** any of them unless `CATALOG_V2_WRITES=on` (see [Ingest and API](Ingest-and-API.md)), with `invalid identifier: v2 write refused: …` (HTTP 400). Reads accept them at all times. v1 records are unchanged on the wire. A v1.0.x binary **cannot** read a v2 record, so the flag must not be turned on until every binary sharing the store root is a v2 reader ([design §3.5](../../design/unified-catalog.md)). Retracting an edge is not gated, because a `Retracted` row names the kind as a plain string that v1 can read. The v1 relation routes accept only the six v1 kinds.
 
+**`Entity.meta` and the lifecycle op (reader release, roadmap PR 11).** `catalog-model` can also *read* the remaining v2 record shapes:
+- `Entity.meta: Option<VersionMeta>` — omitted when `None`, so every v1 entity is byte-identical on the wire;
+- the c1 op `EntityOpKind::Lifecycle { to, at, reason, actor }`, wire form `{"op":"lifecycle","to":{"state":…},"at":…,"reason":…,"actor":…}`, where `reason` is omitted when `None`, `to` refuses an empty yank reason, and `actor` is inline (the envelope stays absent);
+- an optional `actor` on the c1 `EntityOp` and c3 `AttributeOp` envelopes, mirroring `RelationOp.actor`.
+
+`EntityOp::is_v2` / `AttributeOp::is_v2` / `Entity::is_v2` say which records a v1.0.x binary rejects. The store's c1 and c3 gates use them in the same way as the c2 gate (see the store section below).
+
+`catalog_model::RevisionView` is the pure, **read-time** v2 view of one revision, never persisted:
+- the entity;
+- its lifecycle: the latest lifecycle op wins, and no op means `Published` (the upcast);
+- a distinct `archived` / `archived_at` flag, never shown as `Yanked`;
+- the canonical digest with its `digest_status`: `meta` (from `meta`), `computed` (from the body by `canonical_digest`), or `legacy-raw-only` (no body, or a body that is not one YAML document).
+
+The typed facades still carry `meta`/`lifecycle` next to the entity in `Parts`. Moving them in on publish is PR 12.
+
 **Pointers and locators (model only).** From roadmap PR 7, `catalog_model::pointer` defines the following, with no store support yet (pointer registration and `sys.at_uri.*` come in PR 15):
 - `DatasetPointer`, the metadata-only content of a `dataset`/`artifact`/`model` entity. It refuses unknown fields and is capped at 64 KiB of canonical JSON (ADR-1). Plain serde deserialization runs the same validation, so it cannot be bypassed.
 - `Locator`, a checked and normalized URI. Its schemes are the server's source schemes minus plaintext `http`, plus `r2`, `iceberg` and `nats`. `r2` and `iceberg` are labelled ASSUMPTION (§9) but not gated.
@@ -115,6 +130,21 @@ Each reverse row carries a `live` flag (a tombstone); without it an unset/archiv
 - **Error:** `already exists: resource type conflict: path "<path>" is recorded as resource type(s) ["<t>"]; refusing to register it as "<requested>" …` (HTTP 409), built and parsed by `catalog_model::TypeConflict`; still `CatalogError::AlreadyExists`, so no variant was added. Never carries content.
 - **Ingest:** a `SkipReason::TypeConflict` (path, requested type, recorded types, file) and the run continues.
 - **Legacy stores:** nothing is rewritten and reads are unchanged. ASSUMPTION (spec-literal "every type ever registered"): a pre-PR-10 path already recorded under two types is frozen for new registrations of any type; archive and restore of its versions still work.
+
+### The c1/c3 v2 gate and lifecycle folds (roadmap PR 11)
+
+- **One append point per dataset.** Every c1 row (forward, type-index, archive, restore, lifecycle) goes through `append_entity`. Every c3 row (`Set`/`Unset`/reverse) goes through `append_attribute`. Every c2 row goes through `append_relation` (PR 6). Each append point refuses a v2 record unless `CATALOG_V2_WRITES=on`, with `invalid identifier: v2 write refused: <what> …` (HTTP 400). `<what>` is one of: a lifecycle op, `` `Entity.meta` on a registration ``, or an op envelope `` `actor` ``.
+- **Meta registrations are refused up front.** `register` / `register_from_source` refuse a meta-carrying entity before the PR 10 and PR 9 checks and before any row is appended. So with the gate off, nothing is written even when the call would have been a same-hash no-op.
+- **With the gate on**, `meta` is checked with `VersionMeta::validate`; an invalid one is `invalid identifier:`. No `\u{1}digest`/`\u{1}semver` rows are written and no revision is allocated (PR 12). ASSUMPTION: the PR 9 identity stays `content_sha256`, so a same-hash replay whose `meta` differs is a no-op and the recorded entity wins.
+- **`transition_lifecycle(path, version, to, reason, actor, at)`** checks, in this order:
+  1. the gate;
+  2. the inputs: actor non-empty after trimming, at most 256 bytes, no control characters, stored trimmed; reason non-blank and at most 1024 bytes when given; `at` not negative; `to` valid;
+  3. that some `Registered` op exists for `(path, version)`, archived or not — otherwise `not found:`;
+  4. that the move is legal by `Lifecycle::transition` from the folded state, which is `Published` when there is no op — otherwise `invalid state:` (500 in `catalog-api` today; no route yet; PR 20 maps it to 409).
+
+  `at` is caller-supplied, as for `archive`. ASSUMPTION: an archived revision may change lifecycle, and archive/restore never touch it. Refusing `Restored` on a yanked revision is PR 12.
+- **v1 folds ignore lifecycle ops.** `versions()` drops them from its fold input; otherwise a lifecycle op would become a version's latest op and hide the entity. `latest()`, the PR 9/PR 10 checks, `refresh_type_index` and `resources_of_type` handle the variant explicitly and never treat it as a registration or archive. ASSUMPTION: v1 reads, including the HTTP routes, are unchanged by lifecycle in this release, so a yanked revision still appears in them. Lifecycle-aware selection is PR 19's resolve. A yank never frees a `(path, version)` or a path's type.
+- **`revisions(path)` / `revision(path, version)`** return `RevisionView`s, archived revisions included, sorted by version. They are folded per version (never `.last()` over the path) and read v2 records whatever the gate says.
 
 ### The fold trap (this is already written; do not regress it)
 

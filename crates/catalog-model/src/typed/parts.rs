@@ -57,20 +57,23 @@ pub(crate) fn invalid<T>(
 ///
 /// `entity`, `attributes` and `relations` are the persisted shapes, unchanged.
 ///
-/// ⚠ **`meta` and `lifecycle` are carried next to the entity, not inside it**,
-/// because `Entity.meta` and `EntityOpKind::Lifecycle` do not exist until PR 11.
-/// In PR 11 `meta` moves into `Entity.meta` and `lifecycle` becomes the fold of the
-/// entity's lifecycle ops; until then **neither is persisted** by anything — a
-/// store write of `entity` drops them.
+/// ⚠ **`meta` and `lifecycle` are still carried next to the entity, not inside it.**
+/// PR 11 added the persisted homes — `Entity.meta` and the c1 op
+/// `EntityOpKind::Lifecycle`, folded at read time by
+/// [`crate::revision::RevisionView`] — but deliberately kept this shape: the
+/// facades build `entity` with `meta: None`, and moving `Parts::meta` into
+/// `Entity.meta` on publish (and writing an initial lifecycle op) is PR 12's
+/// `publish()`. Until then a store write of `entity` drops `Parts::meta` and
+/// `Parts::lifecycle`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parts {
     pub entity: Entity,
     pub attributes: Vec<Attribute>,
     pub relations: Vec<Relation>,
-    /// Becomes `Entity.meta` in PR 11. Not persisted in PR 5.
+    /// Persisted as `Entity.meta` by PR 12's publish; not copied into `entity` here.
     pub meta: Option<VersionMeta>,
-    /// Becomes the fold of `EntityOpKind::Lifecycle` ops in PR 11. Not persisted
-    /// in PR 5.
+    /// The persisted form is the fold of `EntityOpKind::Lifecycle` ops (PR 11);
+    /// PR 12's publish decides how a facade's initial lifecycle is recorded.
     pub lifecycle: Option<Lifecycle>,
 }
 
@@ -95,6 +98,8 @@ pub(crate) fn new_entity(
         content_sha256: content_sha256(&content),
         content: Some(content),
         archived_at: None,
+        // `Parts::meta` rides next to the entity until PR 12's publish (see `Parts`).
+        meta: None,
     }
 }
 

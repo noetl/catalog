@@ -57,8 +57,10 @@
 //!
 //! # Not in this PR
 //!
-//! Nothing here is persisted (PR 11 adds `Entity.meta` and the lifecycle op;
-//! PR 20 persists keys and trust policies). [`PublisherKey`], [`SignatureRef`] and
+//! Nothing here is persisted by the facades themselves (PR 11 added `Entity.meta`
+//! and the lifecycle op as reader types, but `to_parts` still leaves
+//! `entity.meta` `None` and carries `meta`/`lifecycle` in [`Parts`]; PR 12's publish
+//! moves them in; PR 20 persists keys and trust policies). [`PublisherKey`], [`SignatureRef`] and
 //! [`TrustPolicy`] are in-memory only: **no signature verification and no config
 //! loading** (PR 18).
 
