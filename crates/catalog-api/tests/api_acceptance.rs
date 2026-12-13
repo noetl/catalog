@@ -883,3 +883,198 @@ async fn bulk_ingest_over_http_reports_the_denominator() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
+
+// ===========================================================================
+// Version immutability (roadmap PR 9), over HTTP
+// ===========================================================================
+
+/// The v1 `POST /api/catalog/objects` keeps accepting a caller-chosen `version`. Replaying
+/// the same body is a success with the same response (the ORIGINAL `op_seq`), with and
+/// without extraction; a different body at the same `(path, version)` is **409**, and
+/// the original content is still what the object resolves to.
+#[tokio::test]
+async fn a_replayed_object_is_idempotent_and_a_changed_one_is_409() {
+    let Api { app, _dir } = api();
+    let body = |content: &str, extract: bool| {
+        serde_json::json!({
+            "resource_type": "playbook",
+            "path": "imm/api/obj",
+            "version": 3,
+            "content": content,
+            "extract": extract,
+        })
+    };
+    let src =
+        "workflow:\n  - step: s\n    tool:\n      kind: playbook\n      path: imm/api/child\n";
+
+    let (st, first) = call(&app, post_auth("/api/catalog/objects", body(src, true))).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    assert_eq!(first["relations"], 1, "{first}");
+
+    // Replay with extraction: same op_seq, nothing new recorded.
+    let (st, again) = call(&app, post_auth("/api/catalog/objects", body(src, true))).await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!(again["op_seq"], first["op_seq"]);
+    assert_eq!(again["path"], first["path"]);
+    assert_eq!(again["relations"], 0, "a replay appends no edges: {again}");
+    assert_eq!(again["attributes"], 0, "{again}");
+    // Replay without extraction: same op_seq.
+    let (st, plain) = call(&app, post_auth("/api/catalog/objects", body(src, false))).await;
+    assert_eq!(st, StatusCode::OK, "{plain}");
+    assert_eq!(plain["op_seq"], first["op_seq"]);
+
+    let (_, edges) = call(&app, get("/api/catalog/relations/imm/api/obj")).await;
+    assert_eq!(edges["count"], 1, "no duplicate edge: {edges}");
+
+    // A different body at the same (path, version): 409, both routes.
+    for extract in [false, true] {
+        let (st, b) = call(
+            &app,
+            post_auth("/api/catalog/objects", body("changed: body\n", extract)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "extract={extract}: {b}");
+        let msg = b.as_str().unwrap_or_default();
+        assert!(msg.starts_with("already exists:"), "{msg}");
+        assert!(
+            msg.contains("imm/api/obj") && msg.contains("version 3"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("changed: body"),
+            "never echoes content: {msg}"
+        );
+    }
+
+    let (st, obj) = call(&app, get("/api/catalog/objects/imm/api/obj")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(obj["latest"]["content"], src, "the original still resolves");
+    assert_eq!(obj["versions"].as_array().map(Vec::len), Some(1));
+
+    // A new version is still accepted.
+    let mut v4 = body("changed: body\n", false);
+    v4["version"] = serde_json::json!(4);
+    let (st, b) = call(&app, post_auth("/api/catalog/objects", v4)).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+}
+
+/// The `c2` reverse-key guard is reachable from the v1 relation routes: an endpoint in
+/// the `\u{1}to/` key space is a 400 and nothing is written.
+#[tokio::test]
+async fn a_relation_endpoint_in_the_reverse_key_space_is_400() {
+    let Api { app, _dir } = api();
+    let cases = [
+        ("\u{1}to/victim", "imm/target"),
+        ("imm/src", "\u{1}to/victim"),
+    ];
+    for (from, to) in cases {
+        for method in ["POST", "DELETE"] {
+            let body = serde_json::json!({
+                "from_type": "playbook", "from_path": from,
+                "to_type": "playbook", "to_path": to,
+                "kind": "invokes"
+            });
+            let req = Request::builder()
+                .method(method)
+                .uri("/api/catalog/relations")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::from(body.to_string()))
+                .expect("req");
+            let (st, b) = call(&app, req).await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "{method} {from:?}->{to:?}: {b}"
+            );
+            let msg = b.as_str().unwrap_or_default();
+            assert!(
+                msg.starts_with("invalid identifier:") && msg.contains("reverse-edge"),
+                "{msg}"
+            );
+        }
+    }
+    for (path, field) in [
+        ("/api/catalog/relations-to/victim", "callers"),
+        ("/api/catalog/relations-to/imm/target", "callers"),
+        ("/api/catalog/relations/imm/src", "edges"),
+    ] {
+        let (st, b) = call(&app, get(path)).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {b}");
+        assert_eq!(b["count"], 0, "{path} must be empty ({field}): {b}");
+    }
+}
+
+/// Bulk ingest over a file whose content changed while its `metadata.version` did not is
+/// a **200 with the accounting**, not a 409 and not an aborted run: the file is a
+/// `version conflict` skip naming `path@version` and the file, and every other file in
+/// the source is still catalogued.
+#[tokio::test]
+async fn bulk_ingest_reports_a_changed_file_at_the_same_version_as_a_skip() {
+    let Api { app, _dir } = api();
+    let dir = tempfile::tempdir().expect("td");
+    let src = dir.path().join("objs");
+    std::fs::create_dir_all(&src).expect("mkdir");
+    std::fs::write(
+        src.join("a.yaml"),
+        "kind: Playbook\nmetadata:\n  path: imm/ingest/a\n",
+    )
+    .expect("write");
+    let req = || {
+        post_auth(
+            "/api/catalog/ingest",
+            serde_json::json!({"source": format!("dir:{}", dir.path().display()), "subpath": "objs"}),
+        )
+    };
+
+    let (st, first) = call(&app, req()).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    assert_eq!(first["registered"], 1, "{first}");
+
+    // Change a.yaml without bumping metadata.version, and add a new file after it.
+    std::fs::write(
+        src.join("a.yaml"),
+        "kind: Playbook\nmetadata:\n  path: imm/ingest/a\nsecret_marker: changed\n",
+    )
+    .expect("write");
+    std::fs::write(
+        src.join("b.yaml"),
+        "kind: Playbook\nmetadata:\n  path: imm/ingest/b\n",
+    )
+    .expect("write");
+
+    let (st, b) = call(&app, req()).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "a conflict is accounting, not an error: {b}"
+    );
+    println!("ingest with conflict: {b}");
+    assert_eq!(b["scanned"], 2, "{b}");
+    assert_eq!(b["registered"], 1, "b.yaml still registers: {b}");
+    assert_eq!(b["accounts_for_every_file"], true, "{b}");
+    let skipped = b["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 1, "{b}");
+    let origin = skipped[0]["origin"].as_str().unwrap_or_default();
+    let reason = skipped[0]["reason"].as_str().unwrap_or_default();
+    assert!(origin.ends_with("a.yaml"), "{origin}");
+    assert!(reason.starts_with("version conflict:"), "{reason}");
+    assert!(
+        reason.contains("imm/ingest/a@1") && reason.contains("a.yaml"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("secret_marker"),
+        "never echoes content: {reason}"
+    );
+
+    // The original content of a still resolves; b was catalogued.
+    let (st, obj) = call(&app, get("/api/catalog/objects/imm/ingest/a")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        obj["latest"]["content"],
+        "kind: Playbook\nmetadata:\n  path: imm/ingest/a\n"
+    );
+    let (st, _) = call(&app, get("/api/catalog/objects/imm/ingest/b")).await;
+    assert_eq!(st, StatusCode::OK);
+}

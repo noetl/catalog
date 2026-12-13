@@ -209,6 +209,37 @@ pub fn assert_forward_path_is_not_a_reverse_key(path: &str) -> Result<(), String
     Ok(())
 }
 
+/// **The `c2` reverse-key guard** (design/unified-catalog.md §3.1, roadmap PR 9): a
+/// forward relation write's endpoints must not intrude on the reverse-edge key space.
+///
+/// * `from_path` is the forward row's index key. One beginning with
+///   [`EDGE_TO_KEY_PREFIX`] would land *inside* the reverse key space, under the very
+///   key `relations_to(<rest>)` reads.
+/// * `to_path` is checked too, deliberately. The reverse row is keyed
+///   `\u{1}to/<to_path>`, so a `to_path` that already begins with the sentinel would
+///   create a nested `\u{1}to/\u{1}to/…` key. That does not collide today, but a
+///   synthetic key is never a real resource path, so an edge naming one as its target
+///   is a malformed record, and refusing it keeps the key space closed rather than
+///   merely non-colliding.
+///
+/// Returns an error (mapped to `invalid identifier:`, HTTP 400) rather than panicking:
+/// the paths come from callers and documents, untrusted input.
+pub fn assert_relation_endpoints_are_not_reverse_keys(
+    from_path: &str,
+    to_path: &str,
+) -> Result<(), String> {
+    for (path, which) in [(from_path, "from_path"), (to_path, "to_path")] {
+        if path.starts_with(EDGE_TO_KEY_PREFIX) {
+            return Err(format!(
+                "relation {which} {path:?} begins with the reverse-edge sentinel; it \
+                 would collide with the c2 reverse key space and silently answer \
+                 relations-to queries"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AttributeDataset;
 

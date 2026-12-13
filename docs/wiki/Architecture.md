@@ -21,7 +21,7 @@ design/catalog-model.md
 
 ⚠ **A crate that EHDB itself might depend on must depend only on `catalog-model`.** Pulling in `catalog-store`, `catalog-ingest`, or `catalog-api` from EHDB would be a dependency cycle. EHDB already has two unrelated "catalog" names (`ehdb-catalog` and the D7 registry in `ehdb-l0`); this repo is a third, separate thing.
 
-`catalog-api` and `catalog-ingest` are written against the [`CatalogRepository`](https://github.com/noetl/catalog/blob/v1.0.1/crates/catalog-model/src/repository.rs) trait in `catalog-model`. `CatalogStore` is the EHDB-backed implementation. `CatalogError` lives in the same crate so a consumer can name failures without linking EHDB. Its `Display` prefixes (`invalid identifier:`, `invalid state:`, `already exists:`, `not found:`, `storage error:`) are its `Display` contract. Only some of them affect HTTP status. `catalog-api`'s `store_err` returns 400 when the message starts with `invalid identifier` or contains `is not one of`, `must be a flag`, `must not be empty`, `unknown relation kind`, or `not a known`. Everything else returns 500, including `invalid state:`, `already exists:`, `not found:`, and `storage error:`.
+`catalog-api` and `catalog-ingest` are written against the [`CatalogRepository`](https://github.com/noetl/catalog/blob/v1.0.1/crates/catalog-model/src/repository.rs) trait in `catalog-model`. `CatalogStore` is the EHDB-backed implementation. `CatalogError` lives in the same crate so a consumer can name failures without linking EHDB. Its `Display` prefixes (`invalid identifier:`, `invalid state:`, `already exists:`, `not found:`, `storage error:`) are its `Display` contract. Only some of them affect HTTP status. `catalog-api`'s `store_err` returns 409 when the message starts with `already exists` (since roadmap PR 9). It returns 400 when the message starts with `invalid identifier` or contains `is not one of`, `must be a flag`, `must not be empty`, `unknown relation kind`, or `not a known`. Everything else returns 500, including `invalid state:`, `not found:`, and `storage error:`.
 
 ## The model
 
@@ -90,7 +90,20 @@ Three reverse indexes and one type registry live *inside* the existing datasets 
 | `c3` | `path` | `\u{1}attr/<name>` | which objects carry attribute N |
 | `c4` | type `name` | `\u{1}alltypes` (`TYPE_REGISTRY_KEY`, one shared key) | every declared resource type |
 
-A forward entity or attribute write whose path intrudes on a synthetic key is **refused**: entity registration calls `assert_forward_path_is_not_a_synthetic_key`, attribute writes call `assert_forward_path_is_not_a_reverse_key`. `assert_relation` / `retract_relation` have no such guard against the `c2` `\u{1}to/` key space. Each reverse row carries a `live` flag (a tombstone); without it an unset/archive would leave the resource in the reverse answer forever. `partition()` is derived from `index_key()`, never from the path. Synthetic rows are excluded from a forward fold's *input*, not its output — otherwise a reverse attribute row would shadow a real attribute, or a type row with `version: 0` would invent a phantom version.
+A forward write whose path intrudes on a synthetic key is **refused**:
+- entity registration calls `assert_forward_path_is_not_a_synthetic_key`;
+- attribute writes call `assert_forward_path_is_not_a_reverse_key`;
+- since roadmap PR 9, `assert_relation` and `retract_relation` call `assert_relation_endpoints_are_not_reverse_keys`. It refuses a `from_path` **or** `to_path` that begins with `\u{1}to/`, with `invalid identifier:` (HTTP 400), before any row is appended. `to_path` is checked because the reverse row is keyed `\u{1}to/<to_path>`, so a sentinel target would create a nested synthetic key. An extracted edge that fails this check is dropped (not counted) by `register_from_source`, because extraction never gates a registration. Each reverse row carries a `live` flag (a tombstone); without it an unset/archive would leave the resource in the reverse answer forever. `partition()` is derived from `index_key()`, never from the path. Synthetic rows are excluded from a forward fold's *input*, not its output — otherwise a reverse attribute row would shadow a real attribute, or a type row with `version: 0` would invent a phantom version.
+
+### Version immutability (roadmap PR 9)
+
+`register` / `register_from_source` treat a `(path, version)` as immutable once written. The rule is checked before any append, and it is atomic only under the single writer:
+- **Same `content_sha256`:** an idempotent no-op. Nothing is appended to any dataset, and the original forward `op_seq` is returned.
+- **Different hash:** `already exists:` naming the path and version.
+- **Ingest:** a different hash is not a run failure. `catalog-ingest` records it as a `SkipReason::VersionConflict` (`path@version` + file, never content) and continues, so the accounting still balances.
+- **Not healed by a replay:** a registration that crashed after its forward row (type-index row or extraction rows missing) stays half-written under a same-hash replay. Archive + restore re-append the type-index row; general repair is deferred to the `tick()` repair pass (design §3.4).
+
+"Existing" is the latest `Registered` op for that version, folded per version, never `.last()` and never `versions()`, which drops archived and restored versions. **Archived versions count**: archiving never frees a version, and a same-hash replay does not restore it. ASSUMPTION (spec-literal): hash equality alone is the identity, so a same-hash replay under a different `resource_type` is a no-op and the recorded entity wins. Single type per path is PR 10. No persisted format changed.
 
 ### The fold trap (this is already written; do not regress it)
 

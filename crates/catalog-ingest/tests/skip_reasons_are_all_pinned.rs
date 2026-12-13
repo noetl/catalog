@@ -21,6 +21,7 @@ fn label_of(r: &SkipReason) -> &'static str {
         SkipReason::Unparseable(_) => "unparseable",
         SkipReason::NoKind => "no_kind",
         SkipReason::NoMetadataPath => "no_metadata_path",
+        SkipReason::VersionConflict { .. } => "version_conflict",
     }
 }
 
@@ -53,6 +54,11 @@ fn every_skip_reason_arm_is_pinned_and_every_pin_is_reachable() {
         SkipReason::Unparseable("x".into()),
         SkipReason::NoKind,
         SkipReason::NoMetadataPath,
+        SkipReason::VersionConflict {
+            path: "a/b".into(),
+            version: 1,
+            origin: "x.yaml".into(),
+        },
     ];
     println!(
         "SkipReason arms: {}   pinned labels: {}",
@@ -111,15 +117,31 @@ fn every_pinned_reason_is_reachable_from_a_real_ingestion() {
         "kind: Playbook\nmetadata:\n  name: x\n",
     );
 
+    // `version_conflict` needs recorded state: register `conflict/pb` once, then change
+    // its content without bumping `metadata.version`.
+    write(
+        &src,
+        "pb/conflict.yaml",
+        "kind: Playbook\nmetadata:\n  path: conflict/pb\n",
+    );
     let mut store = CatalogStore::open(&StoreConfig::new(dir.path().join("store"))).expect("open");
-    let res = ingest(&mut store, &Source::Dir(src), "pb", 1).expect("ingest");
+    let seed = ingest(&mut store, &Source::Dir(src.clone()), "pb", 1).expect("seed ingest");
+    assert_eq!(seed.registered, 1, "{}", seed.summary());
+    write(
+        &src,
+        "pb/conflict.yaml",
+        "kind: Playbook\nmetadata:\n  path: conflict/pb\nchanged: true\n",
+    );
+    let res = ingest(&mut store, &Source::Dir(src), "pb", 2).expect("ingest");
     println!("{}", res.summary());
+    assert!(res.accounts_for_every_file());
+    assert_eq!(res.registered, 0);
 
     let produced: std::collections::BTreeSet<&str> =
         res.skipped.iter().map(|(_, r)| label_of(r)).collect();
     println!("reasons a real ingestion produced: {produced:?}");
     assert_eq!(
-        res.scanned, 3,
+        res.scanned, 4,
         "the fixture must contain exactly one document per reason"
     );
     for l in metrics::SKIP_REASONS {

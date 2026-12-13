@@ -46,11 +46,11 @@ pub type CatalogResult<T> = Result<T, CatalogError>;
 /// "2" would describe both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Registered {
-    /// The entity op's sequence number.
+    /// The entity op's sequence number — the original one on an idempotent replay.
     pub op_seq: u64,
-    /// Relations appended to `c2`.
+    /// Relations appended to `c2` **by this call** (0 on an idempotent replay).
     pub relations: usize,
-    /// Attributes appended to `c3`.
+    /// Attributes appended to `c3` **by this call** (0 on an idempotent replay).
     pub attributes: usize,
 }
 
@@ -101,11 +101,20 @@ pub trait CatalogRepository {
     // --- entities -----------------------------------------------------------
 
     /// Register one entity version. Returns the op's sequence number.
+    ///
+    /// A `(path, version)` is **immutable** once written (roadmap PR 9): the same
+    /// `content_sha256` again is a no-op that appends nothing and returns the
+    /// **original** sequence; a different hash is [`CatalogError::AlreadyExists`]. An
+    /// archived version still counts as written.
     fn register(&mut self, entity: Entity) -> CatalogResult<u64>;
 
     /// Register an entity from its source document, recording the relations and
     /// attributes extraction finds. Extraction never gates the registration; `Err` is a
     /// storage (or identifier) failure, never an extraction failure.
+    ///
+    /// Same immutability rule as [`Self::register`], checked before extraction: a
+    /// same-hash replay appends nothing and returns the original `op_seq` with zero
+    /// counts; a different hash is `already exists:` and appends nothing.
     fn register_from_source(
         &mut self,
         entity: Entity,

@@ -95,10 +95,17 @@ fn every_scanned_file_is_either_registered_or_skipped_with_a_reason() {
             SkipReason::Unparseable(_) => "unparseable",
             SkipReason::NoMetadataPath => "no_metadata_path",
             SkipReason::NoKind => "no_kind",
+            // Needs recorded state, so it cannot occur on this fresh store; it is
+            // exercised by `reingest_immutability.rs` and `skip_reasons_are_all_pinned.rs`.
+            SkipReason::VersionConflict { .. } => "version_conflict",
         })
         .collect();
     println!("skip arms exercised: {reasons:?}");
-    assert_eq!(reasons.len(), 3, "all three skip arms must be exercised");
+    assert_eq!(
+        reasons.len(),
+        3,
+        "all three document-shape skip arms must be exercised"
+    );
     // ⚠ The `Dashboard` document is now REGISTERED, not skipped: removing the allowlist
     // is the point. A non-noetl type is catalogued and reported in `new_types`.
     assert!(
