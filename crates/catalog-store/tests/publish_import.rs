@@ -603,3 +603,152 @@ fn publish_and_import_onto_the_v1_0_1_fixture_and_repair_leaves_v1_rows_alone() 
     );
     assert_eq!(s.tick().unwrap().repair_pending, 0);
 }
+
+/// **P2, PR 12 review: no revision is ever born archived.** `archive()` stays
+/// permissive (v1 behaviour, kept on purpose): archiving a never-registered
+/// version appends an orphan `Archived` op — the v1 `DELETE
+/// /api/catalog/objects/{path}?version=N` route answers **200** for it whenever the
+/// path has some live version, and `store_err` is not involved. Publish must then
+/// skip past that revision and import must refuse it, appending nothing.
+#[test]
+fn an_orphan_archive_of_a_never_registered_version_is_never_inherited_by_a_new_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path(), Some(true));
+    assert_eq!(s.publish(req("o/p", A, None)).unwrap().revision, 1);
+    // Orphans at 2 (archived) and 3 (archived, then restored): both are skipped.
+    s.archive("o/p", 2, 7).expect("permissive: v1 behaviour");
+    s.archive("o/p", 3, 8).expect("permissive");
+    s.restore("o/p", 3).expect("permissive");
+    assert_eq!(
+        s.versions("o/p").unwrap().len(),
+        1,
+        "the orphans register nothing"
+    );
+
+    // Import of the orphaned next revision is refused before any append.
+    let p0 = probe_seq(&mut s);
+    let p1 = probe_seq(&mut s);
+    let e = s.import(req("o/p", B, None), 2).unwrap_err();
+    assert!(
+        matches!(&e, CatalogError::InvalidState(m) if m.contains("import refused")),
+        "{e}"
+    );
+    assert_eq!(
+        probe_seq(&mut s) - p1,
+        p1 - p0,
+        "the refused import appended nothing"
+    );
+
+    // Publish skips past the orphans and is not born archived.
+    let p = s.publish(req("o/p", B, Some("1.0.0"))).unwrap();
+    assert_eq!((p.revision, p.deduplicated), (4, false));
+    let revs = s.revisions("o/p").unwrap();
+    let r4 = revs
+        .iter()
+        .find(|r| r.entity.version == 4)
+        .expect("revision 4");
+    assert!(!r4.archived, "born live");
+    assert_eq!(s.latest("o/p").unwrap().unwrap().version, 4);
+    assert_eq!(s.revision_by_semver("o/p", &sv("1.0.0")).unwrap(), Some(4));
+    // A replay dedups onto it; the skipped numbers stay holes for import.
+    assert!(
+        s.publish(req("o/p", B, Some("1.0.0")))
+            .unwrap()
+            .deduplicated
+    );
+    let e = s.import(req("o/p", C, None), 3).unwrap_err();
+    assert!(
+        matches!(&e, CatalogError::InvalidState(m) if m.contains("import hole")),
+        "{e}"
+    );
+    assert_eq!(s.import(req("o/p", C, None), 5).unwrap().revision, 5);
+
+    // A fresh path whose first version was orphan-archived starts above it.
+    s.archive("o/fresh", 1, 9).expect("permissive");
+    assert_eq!(s.publish(req("o/fresh", A, None)).unwrap().revision, 2);
+    assert!(!s.revisions("o/fresh").unwrap()[0].archived);
+
+    // Durable across reopen.
+    drop(s);
+    let s = open(dir.path(), Some(true));
+    assert_eq!(s.latest("o/p").unwrap().unwrap().version, 5);
+    assert_eq!(s.latest("o/fresh").unwrap().unwrap().version, 2);
+}
+
+/// The forward sequence of a v1 registration on a fresh scratch path (each call
+/// appends the same number of ops, so equal gaps between calls mean nothing else
+/// was appended in between).
+fn probe_seq(s: &mut CatalogStore) -> u64 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(1);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    s.register(v1_entity(&format!("probe/{n}"), 1, A, "playbook"))
+        .unwrap()
+}
+
+/// PR 12 review (P2): a semver label must be selectable as `<path>@<semver>`, a
+/// canonical `CatalogRef` within the 2048-byte reference limit. Refused before any
+/// row, on publish and import alike.
+#[test]
+fn a_semver_whose_reference_exceeds_the_reference_limit_is_refused_before_any_row() {
+    use catalog_model::ids::{MAX_PATH_BYTES, MAX_REF_BYTES};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path(), Some(true));
+    let path = format!("l/{}", "p".repeat(MAX_PATH_BYTES - 2));
+    // `<path>@1.0.0-<pre>`: one byte over the limit.
+    let over = format!(
+        "1.0.0-{}",
+        "a".repeat(MAX_REF_BYTES - path.len() - 1 - 6 + 1)
+    );
+    assert_eq!(path.len() + 1 + over.len(), MAX_REF_BYTES + 1);
+    let mut n = 0;
+    let before = probes(&mut s, &mut n);
+    for r in [
+        s.publish(req(&path, A, Some(&over))),
+        s.import(req(&path, A, Some(&over)), 1),
+    ] {
+        let e = r.expect_err("over-long reference");
+        assert!(matches!(e, CatalogError::InvalidIdentifier(_)), "{e:?}");
+        assert!(e.to_string().contains("2048-byte limit"), "{e}");
+    }
+    assert_nothing_appended(before, probes(&mut s, &mut n), "over-long semver ref");
+
+    // Exactly at the limit, and an ordinary label with build metadata: accepted.
+    let at = format!("1.0.0-{}", "a".repeat(MAX_REF_BYTES - path.len() - 1 - 6));
+    assert_eq!(path.len() + 1 + at.len(), MAX_REF_BYTES);
+    let p = s.publish(req(&path, A, Some(&at))).expect("at the limit");
+    assert_eq!(p.revision, 1);
+    assert_eq!(s.revision_by_semver(&path, &sv(&at)).unwrap(), Some(1));
+    let p = s
+        .publish(req("l/normal", A, Some("1.2.3+build.7")))
+        .expect("normal");
+    assert_eq!(p.revision, 1);
+    let p = s
+        .import(req("l/normal", B, Some("1.3.0")), 2)
+        .expect("import");
+    assert_eq!((p.revision, p.deduplicated), (2, false));
+}
+
+/// PR 12 review (P1, documented ASSUMPTION): import creates only live revisions.
+/// Seeding an archived server row is `import` then `archive(path, revision, at)`
+/// by the caller; replaying the import afterwards (the caller's crash recovery)
+/// deduplicates and does not un-archive it.
+#[test]
+fn import_then_archive_seeds_an_archived_revision_and_a_replay_keeps_it_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path(), Some(true));
+    s.import(req("s/p", A, Some("1.0.0")), 1).expect("import 1");
+    s.import(req("s/p", B, None), 2).expect("import 2");
+    s.archive("s/p", 1, 1_000).expect("archive 1");
+    let archived = |s: &CatalogStore| -> Vec<(u32, bool)> {
+        s.revisions("s/p")
+            .unwrap()
+            .iter()
+            .map(|r| (r.entity.version, r.archived))
+            .collect()
+    };
+    assert_eq!(archived(&s), vec![(1, true), (2, false)]);
+    let replay = s.import(req("s/p", A, Some("1.0.0")), 1).expect("replay");
+    assert_eq!((replay.revision, replay.deduplicated), (1, true));
+    assert_eq!(archived(&s), vec![(1, true), (2, false)]);
+}

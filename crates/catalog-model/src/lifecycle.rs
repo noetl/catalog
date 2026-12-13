@@ -282,7 +282,10 @@ pub fn is_valid_media_type(s: &str) -> bool {
 /// or shadow-written from noetl/server through the internal `import`. It was added
 /// in PR 12, inside the Phase 2a reader release, deliberately: `VersionMeta`
 /// validates on deserialize, so every reader must accept the form **before** any
-/// writer (PR 20/22) records it.
+/// writer (PR 20/22) records it. Unlike the other prefixes its remainder is
+/// strict: `<catalog_id>` must be a canonical positive decimal integer that fits
+/// an `i64` (noetl/server's `catalog_id` is a `BIGINT`) — no sign, no leading
+/// zero, not `0` (see [`is_valid_server_catalog_id`]).
 pub const SOURCE_PREFIXES: [&str; 4] = ["git:", "bundle:", "synth:", "server:"];
 
 /// The exact `source` value for an API publish.
@@ -329,7 +332,8 @@ pub struct VersionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_until: Option<i64>,
     /// `git:<repo>@<sha>:<path>` | `bundle:<id>` | `api` | `synth:<execution_id>` |
-    /// `server:<catalog_id>` (§3.6 import provenance, accepted from PR 12).
+    /// `server:<catalog_id>` (§3.6 import provenance, accepted from PR 12;
+    /// `<catalog_id>` a canonical positive decimal `i64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -360,7 +364,10 @@ impl VersionMeta {
     /// * `ttl_until`, when present, is not negative.
     /// * `source`, when present, is **strictly** `api` or one of `git:`,
     ///   `bundle:`, `synth:`, `server:` followed by a non-empty remainder without
-    ///   control characters. Strict because `source` is provenance: a free-form
+    ///   control characters; for `server:` the remainder must be a canonical
+    ///   positive decimal integer fitting an `i64` (no sign, no leading zero, not
+    ///   `0`: `server:42` yes, `server:007` / `server:-1` / `server:0` /
+    ///   `server:abc` no). Strict because `source` is provenance: a free-form
     ///   value could not be told apart from a typo. The four §2.3 forms plus §3.6's
     ///   `server:<catalog_id>` (PR 12) are all the design defines; another source is
     ///   a design change, not a new string.
@@ -390,7 +397,8 @@ impl VersionMeta {
                 return bad(
                     "source",
                     format!(
-                        "'{s}' is not 'api' or git:/bundle:/synth:/server: followed by a location"
+                        "'{s}' is not 'api', git:/bundle:/synth: followed by a location, \
+                         or server: followed by a positive decimal catalog id"
                     ),
                 );
             }
@@ -404,10 +412,23 @@ pub fn is_valid_source(s: &str) -> bool {
     if s == SOURCE_API {
         return true;
     }
+    if let Some(id) = s.strip_prefix("server:") {
+        return is_valid_server_catalog_id(id);
+    }
     SOURCE_PREFIXES.iter().any(|p| {
         s.strip_prefix(p)
             .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_control))
     })
+}
+
+/// Whether `id` is a canonical `<catalog_id>` for a `server:` source: ASCII
+/// decimal digits only (no sign, no whitespace), no leading zero, positive, and
+/// within `i64` (noetl/server's `BIGINT` `catalog_id`).
+pub fn is_valid_server_catalog_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && !id.starts_with('0')
+        && id.parse::<i64>().is_ok_and(|n| n > 0)
 }
 
 /// Serde shape of [`VersionMeta`], validated on the way in.
@@ -529,11 +550,30 @@ mod tests {
             "bundle:x",
             "synth:42",
             "server:42",
+            "server:1",
+            "server:9223372036854775807",
         ] {
             assert!(is_valid_source(ok), "{ok}");
         }
         for bad in [
-            "", "API", "git:", "bundle:", "synth:", "server:", "Server:1", "http://x", "apix",
+            "",
+            "API",
+            "git:",
+            "bundle:",
+            "synth:",
+            "server:",
+            "Server:1",
+            "http://x",
+            "apix",
+            "server:abc",
+            "server:-1",
+            "server:+1",
+            "server:0",
+            "server:007",
+            "server: 42",
+            "server:42 ",
+            "server:4x2",
+            "server:9223372036854775808",
         ] {
             assert!(!is_valid_source(bad), "{bad}");
         }

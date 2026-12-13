@@ -10,8 +10,9 @@ use crate::datasets::{
 use crate::fold_latest_by;
 use catalog_model::revision::digest_of;
 use catalog_model::{
-    canonical_digest, Attribute, CatalogError, CatalogPath, CatalogRepository, Digest, Entity,
-    EntityRef, Lifecycle, PublishRequest, Published, Relation, ResourceType, RevisionView,
+    canonical_digest, Attribute, CatalogError, CatalogPath, CatalogRef, CatalogRepository, Digest,
+    Entity, EntityRef, Lifecycle, PublishRequest, Published, Relation, ResourceType, RevisionView,
+    VersionSelector,
 };
 use ehdb_l0::{Dataset, FlushPolicy, L0Config, L0Engine, LocalFsSubstrate};
 
@@ -69,6 +70,12 @@ pub const MAX_LIFECYCLE_REASON_BYTES: usize = 1024;
 /// shows honestly that the row was re-derived later. The `system:` prefix matches
 /// the design's other store-originated actor (`system:ttl-reaper`, §3.2).
 pub const REPAIR_ACTOR: &str = "system:repair";
+
+/// Records per `read_partition_after_limited` batch in the `tick()` repair scan:
+/// bounds the scan's peak memory (EHDB warns an unbounded partition read is an OOM
+/// hazard, noetl/ai-meta#298). Tiny in unit tests, so every repair test drains
+/// several batches per shard.
+const REPAIR_SCAN_BATCH: usize = if cfg!(test) { 3 } else { 1024 };
 
 /// Whether a value of [`V2_WRITES_ENV`] enables v2 writes. `None` is "unset".
 ///
@@ -240,6 +247,27 @@ fn validate_actor(actor: &str, what: &str) -> Result<String> {
         )));
     }
     Ok(actor.to_string())
+}
+
+/// A semver label must be selectable: the exact reference `<path>@<semver>` must
+/// parse back ([`CatalogRef::parse`], including its [`catalog_model::ids::MAX_REF_BYTES`]
+/// limit) as `path` with a [`VersionSelector::Semver`] equal to the label (build
+/// metadata included). Otherwise a published label could never be resolved by
+/// `path@semver`. Returns the reason on refusal.
+fn check_semver_reference(path: &str, v: &semver::Version) -> std::result::Result<(), String> {
+    let reference = format!("{path}@{v}");
+    let parsed = CatalogRef::parse(&reference).map_err(|e| {
+        format!("semver {v} of {path:?} is not selectable as a catalog reference: {e}")
+    })?;
+    let same_path = parsed.path.as_ref().map(|p| p.as_str()) == Some(path);
+    let same_label = matches!(&parsed.selector, VersionSelector::Semver(s) if s == v);
+    if !same_path || !same_label || parsed.expect.is_some() || parsed.resource_type.is_some() {
+        return Err(format!(
+            "semver {v} of {path:?}: the reference does not parse back as that path at \
+             semver {v}"
+        ));
+    }
+    Ok(())
 }
 
 /// The semver label recorded on an entity, if any.
@@ -759,6 +787,17 @@ impl CatalogStore {
     /// ⚠ Archive is **not** a lifecycle state (§2.3): it appends an `Archived` op and
     /// never touches the revision's lifecycle, which [`Self::revisions`] keeps
     /// showing next to the distinct `archived` flag.
+    ///
+    /// # Permissive on unregistered versions (decision, PR 12 review)
+    ///
+    /// `archive` does **not** check that `(path, version)` was ever registered: an
+    /// unregistered version gets an orphan `Archived` op, exactly as in v1 (the v1
+    /// `DELETE /api/catalog/objects/{path}?version=N` route checks only that the
+    /// path has *some* live version, and answers 200). Kept on purpose: a v1 store
+    /// may already hold such orphans, so tightening this would not protect existing
+    /// data, and `store_err` would map a `not found:` here to 500. Instead
+    /// [`Self::publish`] skips past, and [`Self::import`] refuses, any revision that
+    /// already carries forward ops, so no revision is ever born archived.
     pub fn archive(&mut self, path: &str, version: u32, at: i64) -> Result<u64> {
         let op = EntityOp {
             // Assigned by the engine in `append_writer_assigned`; see
@@ -789,6 +828,10 @@ impl CatalogStore {
     /// `POST /api/catalog/restore` route maps `invalid state` to **500** today
     /// (`store_err`); PR 20 should map it to 409. Archiving a yanked revision stays
     /// allowed (archive and lifecycle are independent axes).
+    ///
+    /// Like [`Self::archive`], restore of a never-registered version is permissive
+    /// (it appends an orphan `Restored`); publish/import treat that version as
+    /// orphaned too.
     pub fn restore(&mut self, path: &str, version: u32) -> Result<u64> {
         let ops: Vec<EntityOp> = self
             .entities
@@ -947,8 +990,15 @@ impl CatalogStore {
     ///    rewritten); the actor follows the lifecycle-op rules (stored trimmed);
     ///    `meta` passes [`catalog_model::VersionMeta::validate`]; the content has a
     ///    canonical digest ([`canonical_digest`]; content that is not one YAML/JSON
-    ///    document **cannot be published**, and the error never echoes it); and
-    ///    `meta.canonical_digest` equals it.
+    ///    document **cannot be published**, and the error never echoes it);
+    ///    `meta.canonical_digest` equals it; and a semver, when given, is
+    ///    selectable: `<path>@<semver>` parses back as a canonical
+    ///    [`CatalogRef`] at [`VersionSelector::Semver`] equal to the label, within
+    ///    the 2048-byte reference limit.
+    ///    * **ASSUMPTION — `server:` source on publish:** `meta.source =
+    ///      "server:<catalog_id>"` (§3.6) is accepted on `publish` too, not only on
+    ///      `import`; the store does not tie a source to an operation. Restricting
+    ///      who may claim server provenance is the callers' authorization (PR 20).
     /// 3. **One resource type per path** (PR 10, [`Self::check_single_type`]), over
     ///    the same one read of the path's forward history as everything below.
     /// 4. **Dedup by canonical digest, per path** (§2.3). Decided from the path's
@@ -968,6 +1018,10 @@ impl CatalogStore {
     ///    `deduplicated: true` and the original forward `op_seq`, appending nothing.
     ///    When several eligible revisions hold it (a republish after a yank, an
     ///    import, or a legacy store), the **highest** is returned (deterministic).
+    ///    A **legacy v1 revision** holding the content dedups too, and does so
+    ///    **permanently**: nothing is appended, so it stays without digest/semver
+    ///    index rows (the repair only indexes v2 forward rows) and is not listed by
+    ///    [`Self::paths_with_digest`].
     ///    * **ASSUMPTION — same digest, semver:** no semver requested, or exactly
     ///      the semver the revision already carries, is the idempotent dedup. A
     ///      *different* semver, or a semver for a revision recorded without one, is
@@ -981,7 +1035,12 @@ impl CatalogStore {
     ///    forward rows, like dedup.
     /// 6. **Allocate** `revision = max(version of every Registered op ever written
     ///    for the path) + 1` — archived, restored and legacy v1 versions included,
-    ///    so a revision number is never reused; `1` for a fresh path.
+    ///    so a revision number is never reused; `1` for a fresh path. **Orphan
+    ///    skip (PR 12 review):** a candidate revision that already carries forward
+    ///    ops although it was never registered — an orphan `Archived`/`Restored`
+    ///    left by the permissive legacy [`Self::archive`] / [`Self::restore`] (or
+    ///    the v1 `DELETE` route) — is skipped, so a new revision is never born
+    ///    archived; the skipped number stays a permanent hole.
     ///
     /// Then append, **forward row first** (§3.4 crash ordering): the `Registered`
     /// entity (`content`, raw `content_sha256`, `meta` copied in, envelope `actor`),
@@ -1033,12 +1092,27 @@ impl CatalogStore {
     ///   hole: …` (500 today, 409 in PR 20). Import never fills a hole: the
     ///   history below `max` is already decided, and accepting a back-dated revision
     ///   would let `max+1`-style reasoning diverge between the store and the server.
+    /// * **`revision == max + 1` but already carrying forward ops** (an orphan
+    ///   `Archived`/`Restored` appended by the permissive legacy [`Self::archive`] /
+    ///   [`Self::restore`] for a never-registered version): refused as `invalid
+    ///   state: import refused: …` (500 today, 409 in PR 20), appending nothing —
+    ///   the imported revision would otherwise be born archived. Unlike publish,
+    ///   import cannot skip past it: the revision is the caller's.
     /// * **`revision == max + 1`:** appended exactly like a publish at that revision,
     ///   after semver uniqueness (publish step 5). An **earlier revision already
     ///   holding the same digest does not block it** (§3.4, §7 row 12, ADR-2): the
     ///   server's history is replayed as is, so a path may hold several revisions
     ///   with one digest (otherwise seeding such a path would be blocked for good).
     ///   [`Self::paths_with_digest`] then reports the highest of them.
+    ///
+    /// **ASSUMPTION — import creates only live revisions.** §3.6 server-export
+    /// rows carry `archived_at`, but `import` always writes `archived_at: None`:
+    /// PR 12's scope is next-revision append or same-digest replay. Seeding an
+    /// archived server row is `import` followed by
+    /// [`archive(path, revision, at)`](Self::archive) by the caller (PR 20/22). A
+    /// crash between the two leaves a live revision; the caller's idempotent
+    /// replay (the import returns `deduplicated: true`) then archives it. A replay
+    /// of the import after the archive dedups and never un-archives it.
     ///
     /// **Provenance:** §3.6 records `meta.source = "server:<catalog_id>"` for a
     /// seeded revision; `VersionMeta` accepts that form from this release on (the
@@ -1133,6 +1207,9 @@ impl CatalogStore {
         req.meta
             .validate()
             .map_err(|e| bad(format!("{what} of {:?}: {e}", req.path)))?;
+        if let Some(v) = &req.meta.semver {
+            check_semver_reference(&req.path, v).map_err(|e| bad(format!("{what}: {e}")))?;
+        }
         let digest = canonical_digest(&req.content).map_err(|_| {
             bad(format!(
                 "{what} of {:?}: the content is not a single YAML/JSON document, so it has \
@@ -1183,10 +1260,24 @@ impl CatalogStore {
             })
             .map(|(v, (seq, e))| (*v, *seq, e))
             .collect();
-        let next = max.checked_add(1).ok_or_else(|| {
+        // A version above `max` can still carry forward ops: an orphan `Archived`
+        // (or `Restored`) appended by the permissive legacy `archive()`/`restore()`
+        // (or the v1 `DELETE` / restore routes) for a version that was never
+        // registered. A revision allocated there would be born archived, so
+        // publish skips past it and import refuses it (P2, PR 12 review).
+        let orphaned = |v: u32| per_version.contains_key(&v);
+        let exhausted = || {
             CatalogError::InvalidState(format!(
-                "{path:?}: the revision space is exhausted (revision {max} is u32::MAX)"
+                "{path:?}: the revision space is exhausted (revision {max} is u32::MAX, or \
+                 every revision above it carries orphan archive/restore ops)"
             ))
+        };
+        let expected = max.checked_add(1).ok_or_else(exhausted);
+        let next = expected.clone().and_then(|mut v| {
+            while orphaned(v) {
+                v = v.checked_add(1).ok_or_else(exhausted)?;
+            }
+            Ok(v)
         });
 
         match import {
@@ -1208,12 +1299,21 @@ impl CatalogStore {
                          echoed)"
                     )));
                 }
-                let expected = next?;
+                let expected = expected?;
                 if revision > expected {
+                    let orphan_note = if orphaned(expected) {
+                        format!(
+                            " (note: revision {expected} already carries orphan archive/restore \
+                             ops, so importing it is refused too; this path cannot be imported \
+                             past {max})"
+                        )
+                    } else {
+                        String::new()
+                    };
                     return Err(CatalogError::InvalidState(format!(
                         "import gap: {path:?} has revisions up to {max}; the next expected \
                          revision is {expected}, refusing revision {revision} — back-fill the \
-                         missing revisions in order"
+                         missing revisions in order{orphan_note}"
                     )));
                 }
                 if revision < expected {
@@ -1221,6 +1321,13 @@ impl CatalogStore {
                         "import hole: {path:?} revision {revision} was never recorded and lies \
                          below the next expected revision {expected}; an import never fills a \
                          hole in a path's history"
+                    )));
+                }
+                if orphaned(revision) {
+                    return Err(CatalogError::InvalidState(format!(
+                        "import refused: {path:?} revision {revision} was never registered but \
+                         already carries archive/restore ops (an orphan legacy archive); \
+                         importing it would create a revision born archived"
                     )));
                 }
                 // An earlier revision holding the same digest does not block the
@@ -1280,8 +1387,8 @@ impl CatalogStore {
         for (version, (_, e)) in recorded {
             if let Some(v) = recorded_semver(e).filter(|v| semver_identity(v) == id) {
                 return Err(CatalogError::AlreadyExists(format!(
-                    "{path:?}: semver {w} is already bound to revision {version} (as {v}) with \
-                     a different digest; a semver label is never re-pointed"
+                    "{path:?}: semver {w} is already bound to revision {version} (as {v}); a \
+                     semver label is never re-pointed or reused"
                 )));
             }
         }
@@ -1292,8 +1399,11 @@ impl CatalogStore {
     /// first, then the synthetic rows): the `Registered` forward row, the type-index
     /// row, the `\u{1}digest` row and, with a semver, the `\u{1}semver` row. Every
     /// one carries `actor` in its envelope (§2.1). The single definition, so the
-    /// crash-simulation tests write exactly what `publish` writes.
-    fn publish_rows(entity: Entity, actor: &str) -> Vec<EntityOp> {
+    /// crash-simulation tests write exactly what `publish` writes. Public only so
+    /// the rollback-limit test (`tests/v1_reader_rejects_v2_records.rs`) checks the
+    /// production rows; it appends nothing.
+    #[doc(hidden)]
+    pub fn publish_rows(entity: Entity, actor: &str) -> Vec<EntityOp> {
         let path = entity.path.clone();
         let revision = entity.version;
         let meta = entity
@@ -1340,14 +1450,18 @@ impl CatalogStore {
     /// Digest rows are keyed `(path, revision)`, and a path may hold several
     /// revisions with one digest (an import replaying the server's history, or a
     /// republish after a yank/archive). The fold is deterministic: rows fold per
-    /// `(path, revision)` (latest wins), and of the live ones the **highest
-    /// revision** per path is returned — never "whichever row was appended last"
+    /// `(path, revision)` (latest wins), and of the live **index rows** the
+    /// **highest indexed revision** per path is returned — never "whichever row was appended last"
     /// (a `tick()` repair may append rows out of revision order).
     ///
     /// Lists what `publish` / `import` (and the `tick()` repair) indexed. A legacy
     /// v1 revision, or one written by a raw meta-carrying `register`, has no index
     /// row and is not listed, even when its body has this digest (a PR 19 bare-digest
     /// resolve must decide whether to also consult forward rows).
+    ///
+    /// ⚠ **Lifecycle and archive are not applied.** Revision-index rows are always
+    /// live (nothing tombstones them), so the returned revision may be **yanked or
+    /// archived**; PR 19's resolve must apply both before selecting it.
     pub fn paths_with_digest(&self, digest: &Digest) -> Result<Vec<(String, u32)>> {
         let ops = self
             .entities
@@ -1368,8 +1482,9 @@ impl CatalogStore {
     }
 
     /// Fold revision-index rows per `(path, revision)` (latest row wins), keep the
-    /// live ones whose payload path matches the envelope, and return the **highest**
-    /// live revision per path (deterministic whatever the append order). Any other
+    /// live ones whose payload path matches the envelope, and return the **highest
+    /// indexed** revision per path (lifecycle/archive not applied; PR 19 resolve
+    /// must) (deterministic whatever the append order). Any other
     /// op kind under such a key is impossible (exact-key reads, disjoint key
     /// spaces) and is dropped.
     fn fold_revision_rows(ops: Vec<EntityOp>) -> BTreeMap<String, u32> {
@@ -1387,7 +1502,7 @@ impl CatalogStore {
             .collect();
         let mut out: BTreeMap<String, u32> = BTreeMap::new();
         // BTreeMap order: ascending (path, revision), so the last insert per path
-        // is its highest live revision.
+        // is its highest indexed revision.
         for ((path, revision), o) in fold_latest_by(rows, |o| (o.path.clone(), o.version)) {
             match o.op {
                 EntityOpKind::TypeIndex { live: true, .. } => {
@@ -1427,7 +1542,11 @@ impl CatalogStore {
     ///   missing rows are counted as `pending` and the watermark is not advanced.
     /// * **Idempotent:** a second pass finds every row present and appends nothing.
     /// * **Cost.** The first pass after [`Self::open`] scans the whole c1 log once
-    ///   (O(c1 ops); ~1,600 objects expected, a few ops each) plus one indexed read
+    ///   (O(c1 ops); ~1,600 objects expected, a few ops each), drained per shard in
+    ///   batches of [`REPAIR_SCAN_BATCH`] with `read_partition_after_limited` and
+    ///   keeping only each v2 row's type and `meta` (never its body), so peak
+    ///   memory is one part plus one batch plus the v2 metas, not the whole log —
+    ///   still under the API mutex plus one indexed read
     ///   per distinct digest/semver/type key of the v2 rows found. After a pass with
     ///   nothing pending, the in-memory watermark moves to the highest `op_seq`
     ///   scanned, so later ticks read only what was appended since (normally
@@ -1441,23 +1560,38 @@ impl CatalogStore {
     fn repair_index_rows(&mut self) -> Result<(usize, usize)> {
         let from = self.repair_watermark;
         let mut scanned_to = from;
-        let mut v2_forward: BTreeMap<(String, u32), Entity> = BTreeMap::new();
+        // Only what the derivation needs (resource type + meta), never the bodies.
+        let mut v2_forward: BTreeMap<(String, u32), (String, catalog_model::VersionMeta)> =
+            BTreeMap::new();
         for shard in 0..self.shard_count {
-            for op in self
-                .entities
-                .read_partition_after(shard, from)
-                .map_err(from_ehdb)?
-            {
-                scanned_to = scanned_to.max(op.op_seq);
-                match op.op {
-                    EntityOpKind::Registered(e) if e.meta.is_some() && op.actor.is_some() => {
-                        v2_forward.insert((op.path, op.version), *e);
+            // Drained in bounded batches (records arrive in sort-key order), so
+            // the peak is one part plus one batch, not the whole c1 log.
+            let mut cursor = from;
+            loop {
+                let batch = self
+                    .entities
+                    .read_partition_after_limited(shard, cursor, REPAIR_SCAN_BATCH)
+                    .map_err(from_ehdb)?;
+                let full = batch.len() >= REPAIR_SCAN_BATCH;
+                for op in batch {
+                    cursor = cursor.max(op.op_seq);
+                    scanned_to = scanned_to.max(op.op_seq);
+                    match op.op {
+                        EntityOpKind::Registered(e) if op.actor.is_some() => {
+                            let e = *e;
+                            if let Some(meta) = e.meta {
+                                v2_forward.insert((op.path, op.version), (e.resource_type, meta));
+                            }
+                        }
+                        EntityOpKind::Registered(_)
+                        | EntityOpKind::Archived { .. }
+                        | EntityOpKind::Restored
+                        | EntityOpKind::Lifecycle { .. }
+                        | EntityOpKind::TypeIndex { .. } => {}
                     }
-                    EntityOpKind::Registered(_)
-                    | EntityOpKind::Archived { .. }
-                    | EntityOpKind::Restored
-                    | EntityOpKind::Lifecycle { .. }
-                    | EntityOpKind::TypeIndex { .. } => {}
+                }
+                if !full {
+                    break;
                 }
             }
         }
@@ -1465,8 +1599,7 @@ impl CatalogStore {
         let mut reads: BTreeMap<String, Vec<EntityOp>> = BTreeMap::new();
         let mut missing: Vec<EntityOp> = Vec::new();
         let mut type_checked: std::collections::BTreeSet<String> = Default::default();
-        for ((path, revision), e) in &v2_forward {
-            let meta = e.meta.as_ref().expect("filtered on meta");
+        for ((path, revision), (resource_type, meta)) in &v2_forward {
             let mut keys = vec![digest_key(&meta.canonical_digest)];
             if let Some(v) = &meta.semver {
                 keys.push(semver_key(path, v));
@@ -1482,7 +1615,7 @@ impl CatalogStore {
                 }
             }
             if type_checked.insert(path.clone()) {
-                let key = crate::datasets::type_key(&e.resource_type);
+                let key = crate::datasets::type_key(resource_type);
                 let rows = self.read_cached(&mut reads, &key)?;
                 // Fold the path's type-index rows (latest wins), never "any row":
                 // after every revision was archived, a publish that crashed after
@@ -2338,6 +2471,15 @@ impl CatalogStore {
     /// dropped the sources — reclaiming first would find nothing unreferenced and
     /// report a healthy `0`.
     ///
+    /// # The PR 12 repair pass, last
+    ///
+    /// After seal/merge/reclaim (and their metrics) the tick runs the v2 index
+    /// repair. ⚠ A repair error (a failed read or append) makes `tick()` return
+    /// `Err` **although seal/merge/reclaim already ran**, so callers see an error
+    /// for a tick that did most of its work, and `POST /api/catalog/tick` answers
+    /// with the error instead of the counts. The repair watermark does not advance
+    /// on error, so the next tick retries it (the repair is idempotent).
+    ///
     /// # The two lifecycle calls this deliberately does NOT make
     ///
     /// * **`apply_retention`** drops whole parts below a sequence floor. A catalog is
@@ -2379,6 +2521,8 @@ impl CatalogStore {
 
         // PR 12: after seal/merge/reclaim, re-derive missing v2 index rows. Not
         // recorded in the tick metrics (their closed outcome set is unchanged).
+        // ⚠ A repair error makes `tick()` return `Err` although seal/merge/reclaim
+        // above already ran (and were recorded); the next tick retries the repair.
         let (repaired, repair_pending) = self.repair_index_rows()?;
 
         Ok(Ticked {
@@ -3051,6 +3195,120 @@ mod tests {
         assert_eq!(s.tick().unwrap().repaired, 0);
         assert_eq!(s.entities.global_sequence(), seq);
         assert_eq!(s.revisions("c/p").unwrap().len(), 1);
+    }
+
+    /// **P2, PR 12 review: repair across shards.** With `shard_count` 8 the c1
+    /// log is split into 8 partitions; the repair's `0..shard_count` scan plus the
+    /// single global watermark must still find every crashed forward row, also on
+    /// an incremental tick, and reopening with the same shard count is stable.
+    #[test]
+    fn tick_repairs_crashed_publishes_spread_across_eight_shards_incrementally() {
+        const SHARDS: u32 = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let open8 = || {
+            let mut cfg = StoreConfig::new(dir.path()).with_v2_writes(true);
+            cfg.shard_count = SHARDS;
+            CatalogStore::open(&cfg).expect("open")
+        };
+        let mut s = open8();
+        assert_eq!(s.entities.shard_count(), SHARDS);
+        let body = |i: usize| format!("kind: Playbook\nname: m{i}\n");
+        let path = |i: usize| format!("m/p{i}");
+        // The store's own routing: a forward row lives in the shard of its path.
+        let shard_of = |p: &str| <EntityDataset as Dataset>::read_partition(p, SHARDS);
+        let distinct = |r: std::ops::Range<usize>| {
+            r.map(|i| shard_of(&path(i)))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        };
+        assert!(distinct(0..6) >= 3, "batch 1 must span several shards");
+        assert!(distinct(6..12) >= 3, "batch 2 must span several shards");
+        assert!(distinct(0..12) >= 5, "both batches must span most shards");
+
+        let check = |s: &CatalogStore, i: usize, revision: u32, sv: &str| {
+            let d = canonical_digest(&body(i)).unwrap();
+            assert!(
+                s.paths_with_digest(&d)
+                    .unwrap()
+                    .contains(&(path(i), revision)),
+                "digest row of {} @ {revision}",
+                path(i)
+            );
+            let v = semver::Version::parse(sv).unwrap();
+            assert_eq!(
+                s.revision_by_semver(&path(i), &v).unwrap(),
+                Some(revision),
+                "semver row of {}",
+                path(i)
+            );
+        };
+
+        // Batch 1: six paths crash right after their forward row (type + digest +
+        // semver rows missing: 3 each).
+        for i in 0..6 {
+            assert_eq!(
+                crash_publish(&mut s, req(&path(i), &body(i), Some("1.0.0")), 1),
+                1
+            );
+        }
+        assert!(s.resources_of_type("playbook").unwrap().is_empty());
+        let t = s.tick().unwrap();
+        assert_eq!((t.repaired, t.repair_pending), (18, 0));
+        for i in 0..6 {
+            check(&s, i, 1, "1.0.0");
+        }
+
+        // Batch 2 (incremental: the watermark moved): six more paths crash after
+        // the forward row, and a second revision of an existing path crashes
+        // after its type row (digest + semver missing: 2).
+        for i in 6..12 {
+            assert_eq!(
+                crash_publish(&mut s, req(&path(i), &body(i), Some("1.0.0")), 1),
+                1
+            );
+        }
+        assert_eq!(
+            crash_publish(&mut s, req(&path(0), &body(12), Some("2.0.0")), 2),
+            2
+        );
+        let t = s.tick().unwrap();
+        assert_eq!((t.repaired, t.repair_pending), (18 + 2, 0));
+        for i in 0..12 {
+            check(&s, i, 1, "1.0.0");
+        }
+        let d12 = canonical_digest(&body(12)).unwrap();
+        assert_eq!(s.paths_with_digest(&d12).unwrap(), vec![(path(0), 2)]);
+        assert_eq!(
+            s.revision_by_semver(&path(0), &semver::Version::parse("2.0.0").unwrap())
+                .unwrap(),
+            Some(2)
+        );
+        let all: Vec<String> = {
+            let mut v: Vec<String> = (0..12).map(path).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(s.resources_of_type("playbook").unwrap(), all);
+
+        // Idempotent: a second tick appends nothing.
+        let seq = s.entities.global_sequence();
+        assert_eq!(s.tick().unwrap().repaired, 0);
+        assert_eq!(
+            s.entities.global_sequence(),
+            seq,
+            "second tick appends nothing"
+        );
+
+        // Reopen with the same shard count: the full rescan finds nothing missing.
+        drop(s);
+        let mut s = open8();
+        let t = s.tick().unwrap();
+        assert_eq!((t.repaired, t.repair_pending), (0, 0));
+        assert_eq!(s.entities.global_sequence(), seq);
+        for i in 0..12 {
+            check(&s, i, 1, "1.0.0");
+        }
+        assert_eq!(s.resources_of_type("playbook").unwrap(), all);
     }
 
     #[test]

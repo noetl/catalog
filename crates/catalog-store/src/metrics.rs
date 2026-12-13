@@ -2,7 +2,7 @@
 //!
 //! # Why this module exists
 //!
-//! `Ticked { sealed, merged, reclaimed }` and `Ingested { scanned, registered, skipped }`
+//! `Ticked { sealed, merged, reclaimed, repaired, repair_pending }` (metrics expose only the first three) and `Ingested { scanned, registered, skipped }`
 //! were returned by value and **recorded nowhere**. A caller that ignored the return —
 //! which is every caller that is not a test — left the catalog's only health signals
 //! invisible.

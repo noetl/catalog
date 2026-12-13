@@ -34,7 +34,10 @@ pub struct PublishRequest {
     /// without a body could never be deduplicated or verified.
     pub content: String,
     /// `Entity.entity_id` of the new revision (the caller's snowflake, as for a v1
-    /// registration). Ignored by a deduplicated call: the recorded entity wins.
+    /// registration). ⚠ **The caller must set it** ([`Self::with_entity_id`]): the
+    /// store allocates the revision, never the id, and persists this value as given
+    /// — [`PublishRequest::new`] defaults it to 0, which is stored as 0. Ignored by a
+    /// deduplicated call: the recorded entity wins.
     pub entity_id: i64,
     /// Written as `Entity.meta`. `canonical_digest` **must** equal
     /// [`canonical_digest`] of `content`; [`PublishRequest::new`] fills it in.
@@ -46,7 +49,8 @@ pub struct PublishRequest {
 
 impl PublishRequest {
     /// A request whose `meta` is just the content's canonical digest and
-    /// `media_type`; `entity_id` 0. Fails when `content` is not one YAML (or JSON)
+    /// `media_type`; `entity_id` 0 (set the real id with [`Self::with_entity_id`]:
+    /// the store persists it as given and allocates none). Fails when `content` is not one YAML (or JSON)
     /// document — such content can never be published (no canonical digest exists).
     pub fn new(
         resource_type: impl Into<String>,

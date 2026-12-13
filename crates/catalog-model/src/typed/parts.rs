@@ -88,7 +88,9 @@ pub fn content_sha256(content: &str) -> String {
     Digest::sha256(content.as_bytes()).hex().to_string()
 }
 
-/// An entity for a facade. `entity_id` is 0: ids are allocated by the store.
+/// An entity for a facade. `entity_id` is 0: the facade has no id of its own, and
+/// the store persists `entity_id` as given (it allocates revisions, never ids), so a
+/// caller that needs a real id sets it before writing.
 pub(crate) fn new_entity(
     resource_type: &str,
     path: &CatalogPath,
