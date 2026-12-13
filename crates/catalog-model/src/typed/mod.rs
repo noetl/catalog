@@ -19,6 +19,7 @@
 //! | [`Bundle`] | `bundle` | `<ns>/bundles/<name>` | canonical JSON |
 //! | [`PublisherKey`] | `publisher_key` | `<ns>/keys/<publisher id>` | canonical JSON |
 //! | [`TrustPolicy`] | `trust_policy` | `<ns>/trust/policy` | canonical JSON |
+//! | [`LockVersion`] | `lock` | `<ns>/locks/<root path without its ns>` | the **whole** [`crate::deps::Lock`] canonical JSON (its sha256 is the lock digest) |
 //!
 //! # Content
 //!
@@ -37,7 +38,7 @@
 //! reserved prefix (§2.1 principle 3), so the existing `c3` reverse index can
 //! answer e.g. "which tools are gated" without a new dataset:
 //! `sys.contract.*` (+ `labels.*`) for playbooks, `sys.tool.*`, `sys.wasm.*`,
-//! `sys.bundle.*`, `sys.trust.key.*` and `sys.trust.policy.*`. The content is the
+//! `sys.bundle.*`, `sys.trust.key.*`, `sys.trust.policy.*` and `sys.lock.*`. The content is the
 //! source of truth; `from_parts` re-derives the expected attributes and refuses
 //! the parts if any owned attribute is missing, different or unexpected.
 //! Attributes outside a facade's prefixes (extraction facts like `uses_tool.*`,
@@ -62,6 +63,7 @@
 //! loading** (PR 18).
 
 mod bundle;
+mod lock;
 mod parts;
 mod playbook;
 mod tool;
@@ -69,6 +71,7 @@ mod trust;
 mod wasm;
 
 pub use bundle::{Bundle, BundleCaps, BundlePlaybook, BUNDLES_SEGMENT, BUNDLE_FORMAT};
+pub use lock::LockVersion;
 pub use parts::{content_sha256, ModelError, Parts};
 pub use playbook::{
     body_labels, CredentialAlias, ExecutionContract, Exposure, JsonSchemaRef, PlaybookVersion,
@@ -89,4 +92,5 @@ pub mod resource_types {
     pub const BUNDLE: &str = "bundle";
     pub const PUBLISHER_KEY: &str = "publisher_key";
     pub const TRUST_POLICY: &str = "trust_policy";
+    pub const LOCK: &str = "lock";
 }
