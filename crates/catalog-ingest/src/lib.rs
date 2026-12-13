@@ -48,6 +48,24 @@ pub enum SkipReason {
     NoMetadataPath,
     /// Parsed, but no top-level `kind:`, so its resource type is unknown.
     NoKind,
+    /// The file's `(metadata.path, metadata.version)` is already registered with
+    /// **different content** (roadmap PR 9: a `(path, version)` is immutable once
+    /// written). The store refused it and appended nothing; the recorded content still
+    /// resolves. Carries the identity and the file, **never** the content.
+    ///
+    /// ⚠ A skip, not a run-aborting error: one edited-but-not-re-versioned file must not
+    /// stop the rest of a source from being catalogued, and aborting mid-run would leave
+    /// the earlier files registered with no accounting for the later ones. Bump
+    /// `metadata.version` to register the change. (PR 16 stops using
+    /// `metadata.version` as the revision.)
+    VersionConflict {
+        /// `metadata.path` of the document.
+        path: String,
+        /// `metadata.version` (or the default 1) of the document.
+        version: u32,
+        /// The file the document came from.
+        origin: String,
+    },
     // ⚠ There is deliberately NO `UnknownKind` arm any more. Removing the allowlist
     // made it unreachable — nothing can construct it — and an unreachable skip reason
     // is an inert series that reads 0 forever and looks healthy, which is the exact
@@ -61,6 +79,16 @@ impl std::fmt::Display for SkipReason {
             Self::Unparseable(e) => write!(f, "unparseable: {e}"),
             Self::NoMetadataPath => write!(f, "no metadata.path"),
             Self::NoKind => write!(f, "no top-level kind:"),
+            Self::VersionConflict {
+                path,
+                version,
+                origin,
+            } => write!(
+                f,
+                "version conflict: {path}@{version} is already registered with different \
+                 content (file {origin}); a (path, version) is immutable — bump \
+                 metadata.version"
+            ),
         }
     }
 }
@@ -335,9 +363,32 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
             content_sha256: sha256_hex(doc.body.as_bytes()),
             archived_at: None,
         };
-        let reg = store
-            .register_from_source(entity, &doc.body, at)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // ⚠ Re-running ingest over unchanged files is idempotent: the store treats the
+        // same `(path, version)` + same `content_sha256` as a no-op (PR 9) and reports
+        // zero new relations/attributes, while the file still counts as `registered`
+        // (the population accounting is unchanged). A file whose content CHANGED but
+        // whose `metadata.version` did not is refused by the store (`AlreadyExists`,
+        // nothing appended); it is recorded as a `VersionConflict` skip and the run
+        // CONTINUES with the remaining files, so `scanned == registered + skipped`
+        // still holds. Any other store error still aborts the run, naming the file.
+        let origin = doc.origin.display().to_string();
+        let (conflict_path, conflict_version) = (entity.path.clone(), entity.version);
+        let reg = match store.register_from_source(entity, &doc.body, at) {
+            Ok(reg) => reg,
+            Err(catalog_model::CatalogError::AlreadyExists(_)) => {
+                result.skipped.push((
+                    doc.origin,
+                    SkipReason::VersionConflict {
+                        path: conflict_path,
+                        version: conflict_version,
+                        origin,
+                    },
+                ));
+                catalog_store::metrics::record_skip("version_conflict");
+                continue;
+            }
+            Err(e) => return Err(std::io::Error::other(format!("{e} (file {origin})"))),
+        };
         result.registered += 1;
         result.relations += reg.relations;
         result.attributes += reg.attributes;

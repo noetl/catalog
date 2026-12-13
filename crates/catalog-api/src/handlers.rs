@@ -28,10 +28,17 @@ type ApiResult<T> = Result<T, (StatusCode, String)>;
 /// The classification is on the message because the store's `Result` is an opaque
 /// `anyhow`-style error; where that is a guess it stays 500, which is the safe
 /// direction.
+///
+/// `already exists:` is **409 Conflict** (roadmap PR 9): re-registering an existing
+/// `(path, version)` with different content is refused by the store's immutability
+/// rule, which is a conflict with recorded state — not a malformed request, and not a
+/// store failure that a retry could fix.
 fn store_err(e: impl std::fmt::Display) -> (StatusCode, String) {
     let msg = e.to_string();
     let low = msg.to_lowercase();
-    let status = if low.starts_with("invalid identifier")
+    let status = if low.starts_with("already exists") {
+        StatusCode::CONFLICT
+    } else if low.starts_with("invalid identifier")
         || low.contains("is not one of")
         || low.contains("must be a flag")
         || low.contains("must not be empty")
@@ -834,6 +841,10 @@ pub async fn ingest(
 
     let res = {
         let mut s = lock(&state)?;
+        // ⚠ A changed file at an already-registered `(path, version)` is NOT an error
+        // here: ingest records it as a `version conflict` skip and continues (PR 9), so
+        // the caller gets the normal accounting with that skip in it. What can still
+        // fail is the source itself (unreadable dir, bad git ref) or the store.
         catalog_ingest::ingest(&mut *s, &source, &req.subpath, at)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("ingest: {e}")))?
     };

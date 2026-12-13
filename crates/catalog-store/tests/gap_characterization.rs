@@ -1,10 +1,14 @@
 //! **Characterization tests for known gaps** (`design/unified-catalog.md` §7, roadmap
 //! row 2).
 //!
-//! ⚠ These tests assert **current behavior, which is wrong**. They are deliberately not
-//! `#[ignore]`d: each one pins today's answer so that the PR that fixes the gap has to
+//! ⚠ The `gap_*` tests assert **current behavior, which is wrong**. They are deliberately
+//! not `#[ignore]`d: each one pins today's answer so that the PR that fixes the gap has to
 //! flip it on purpose, in the same diff, rather than change the behavior silently. When
 //! one of these fails, read the comment on it before "fixing" the test.
+//!
+//! Remaining gaps in this file: `gap_cross_type_same_path_is_listed_under_both_types_and_merges`
+//! (flipped by PR 10). Flipped so far: the version-overwrite gap, now
+//! `immutability_refuses_different_content_at_same_path_and_version` (PR 9).
 
 use catalog_model::Entity;
 use catalog_store::{CatalogStore, StoreConfig};
@@ -27,42 +31,49 @@ fn entity(resource_type: &str, path: &str, version: u32, content: &str) -> Entit
     }
 }
 
-/// **Gap: published versions are mutable.** Re-registering the same `(path, version)`
-/// with different content is accepted and replaces what `path@1` resolves to.
+/// **Fixed by PR 9 ("Enforce version immutability"); formerly
+/// `gap_overwrite_same_path_and_version_replaces_content`.** Re-registering the same
+/// `(path, version)` with a different `content_sha256` is refused with `already exists:`,
+/// and `path@1` still resolves to the original content.
 ///
-/// FLIPPED BY PR 9 ("Enforce version immutability"): a different `content_sha256` for an
-/// existing `(path, version)` must return `already exists:`, and the original content
-/// must still be what `path@1` resolves to.
+/// Before PR 9 the second registration was accepted, appended a fresh op, and replaced
+/// what `path@1` resolved to. The full immutability matrix (same-hash replay, archived
+/// versions, reopen, the v1.0.1 fixture) is in `tests/version_immutability.rs`.
 #[test]
-fn gap_overwrite_same_path_and_version_replaces_content() {
+fn immutability_refuses_different_content_at_same_path_and_version() {
     let (mut s, _d) = store();
     let path = "gap/playbooks/mutable";
 
-    let first = s
-        .register(entity("playbook", path, 1, "original"))
+    s.register(entity("playbook", path, 1, "original"))
         .expect("first register");
-    let second = s
+    let err = s
         .register(entity("playbook", path, 1, "replacement content"))
-        .expect("CURRENT BEHAVIOR: re-registering path@1 with new content is accepted");
+        .expect_err("a different content_sha256 at an existing (path, version) is refused");
+    let msg = err.to_string();
+    assert!(msg.starts_with("already exists:"), "{msg}");
     assert!(
-        second > first,
-        "the overwrite is a fresh append, not a dedup"
+        msg.contains(path) && msg.contains("version 1"),
+        "names path and version: {msg}"
+    );
+    assert!(
+        !msg.contains("replacement content"),
+        "never echoes content: {msg}"
     );
 
     let versions = s.versions(path).expect("versions");
-    assert_eq!(versions.len(), 1, "still one version: path@1 was replaced");
+    assert_eq!(versions.len(), 1, "still one version");
     assert_eq!(versions[0].version, 1);
     assert_eq!(
         versions[0].content.as_deref(),
-        Some("replacement content"),
-        "CURRENT BEHAVIOR: path@1 now resolves to the second registration's content"
+        Some("original"),
+        "path@1 still resolves to the first registration's content"
     );
     assert_eq!(
         s.latest(path)
             .expect("latest")
             .and_then(|e| e.content)
             .as_deref(),
-        Some("replacement content")
+        Some("original")
     );
 }
 

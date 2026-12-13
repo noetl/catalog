@@ -2,8 +2,9 @@
 
 use crate::datasets::{
     assert_forward_path_is_not_a_reverse_key, assert_forward_path_is_not_a_synthetic_key,
-    AttributeDataset, AttributeOp, AttributeOpKind, EntityDataset, EntityOp, EntityOpKind,
-    RelationDataset, RelationOp, RelationOpKind, TypeDataset, TypeOp,
+    assert_relation_endpoints_are_not_reverse_keys, AttributeDataset, AttributeOp, AttributeOpKind,
+    EntityDataset, EntityOp, EntityOpKind, RelationDataset, RelationOp, RelationOpKind,
+    TypeDataset, TypeOp,
 };
 use crate::fold_latest_by;
 use catalog_model::{
@@ -245,9 +246,96 @@ impl CatalogStore {
 
     // --- writes -------------------------------------------------------------
 
+    /// Register one entity version. **A `(path, version)` is immutable once written**
+    /// (design/unified-catalog.md §7 row 9, §6 "Immutability").
+    ///
+    /// * No record at `(path, version)`: appended (forward row, then type-index row);
+    ///   returns the new forward op's sequence.
+    /// * A record with the **same** `content_sha256`: an idempotent **no-op**. Nothing
+    ///   is appended — no forward row, no type-index row — and the **original** forward
+    ///   op's sequence is returned, so a replay is indistinguishable from the first call.
+    /// * A record with a **different** `content_sha256`: refused with
+    ///   [`CatalogError::AlreadyExists`] (`already exists: …`, HTTP 409 via
+    ///   `catalog-api`). The message names the path and version and never echoes
+    ///   content. Nothing is appended.
+    ///
+    /// What "existing" means is defined on [`Self::recorded_version`]: archived versions
+    /// count, so archiving never frees a `(path, version)` for different content.
+    ///
+    /// ⚠ The check-then-append is atomic only under the **single writer** (`&mut self`,
+    /// and `catalog-api`'s mutex, §3.4). `ehdb-l0` has no expected-version append.
+    ///
+    /// ⚠ **A replay does not heal a half-written registration.** The no-op is decided
+    /// from the forward row alone, so if a previous call crashed after the forward row
+    /// but before the type-index row, a same-hash replay appends nothing and the
+    /// type-index row stays missing. [`Self::archive`] + [`Self::restore`] re-append it
+    /// (both call `refresh_type_index`), but that is a side effect, not a repair path.
+    /// Re-deriving missing synthetic rows from forward rows is deferred to the `tick()`
+    /// repair pass (design §3.4).
     pub fn register(&mut self, entity: Entity) -> Result<u64> {
         assert_forward_path_is_not_a_synthetic_key(&entity.path)
             .map_err(CatalogError::InvalidIdentifier)?;
+        if let Some(original) = self.check_version_immutable(&entity)? {
+            return Ok(original);
+        }
+        self.append_registration(entity)
+    }
+
+    /// The **recorded** registration of `(path, version)`, if any: the forward op's
+    /// sequence and the entity it carries.
+    ///
+    /// This is the immutability check's definition of "existing":
+    ///
+    /// * Folded **per version** with [`fold_latest_by`] over the path's `Registered`
+    ///   ops only — never `.last()` (one path key carries every version) and never
+    ///   [`Self::versions`], which drops a version whose latest op is an archive *or a
+    ///   restore* and so would let either free the slot.
+    /// * **Archived versions count.** An `Archived` op does not erase the record; the
+    ///   version is still resolvable by `entity_id` and its content is still the
+    ///   content of `path@version`. So archive never frees a `(path, version)`.
+    /// * Type-index rows are excluded (they carry `version: 0`).
+    /// * Pre-PR-9 stores may hold several `Registered` ops for one version (the old
+    ///   overwrite). The **latest** is what `latest()`/`versions()` serve, so it is the
+    ///   record compared against and its sequence is the one a no-op returns.
+    fn recorded_version(&self, path: &str, version: u32) -> Result<Option<(u64, Entity)>> {
+        let ops = self.entities.read_index_after(path, 0).map_err(from_ehdb)?;
+        let registered: Vec<_> = ops
+            .into_iter()
+            .filter(|o| o.version == version && matches!(o.op, EntityOpKind::Registered(_)))
+            .collect();
+        let mut folded = fold_latest_by(registered, |o| o.version);
+        Ok(folded.remove(&version).and_then(|o| match o.op {
+            EntityOpKind::Registered(e) => Some((o.op_seq, *e)),
+            _ => None,
+        }))
+    }
+
+    /// The immutability rule, before any append. `Ok(Some(seq))` is an idempotent
+    /// replay (return `seq`, append nothing); `Ok(None)` means "not yet recorded,
+    /// append"; `Err(AlreadyExists)` is a different-content collision.
+    ///
+    /// ⚠ **ASSUMPTION (spec-literal, §7 row 9):** `content_sha256` equality alone is
+    /// the identity. A replay whose `resource_type`, `entity_id` or `content`
+    /// projection differs but whose hash matches is still a no-op: the recorded entity
+    /// wins and nothing about the replay is written. Refusing a different
+    /// `resource_type` on a path is PR 10's rule (single type per path), not this one.
+    fn check_version_immutable(&self, entity: &Entity) -> Result<Option<u64>> {
+        match self.recorded_version(&entity.path, entity.version)? {
+            None => Ok(None),
+            Some((seq, recorded)) if recorded.content_sha256 == entity.content_sha256 => {
+                Ok(Some(seq))
+            }
+            Some(_) => Err(CatalogError::AlreadyExists(format!(
+                "{:?} version {} is already registered with different content \
+                 (content_sha256 differs); a (path, version) is immutable once written \
+                 — register a new version instead",
+                entity.path, entity.version
+            ))),
+        }
+    }
+
+    /// The append half of [`Self::register`], after every check has passed.
+    fn append_registration(&mut self, entity: Entity) -> Result<u64> {
         let type_name = entity.resource_type.clone();
         let path_for_index = entity.path.clone();
         let op = EntityOp {
@@ -517,7 +605,13 @@ impl CatalogStore {
     /// ⚠ A v2 edge (`depends_on`/`produces`/`consumes`, or `Provenance::Resolved`)
     /// is refused unless v2 writes are on — see [`V2_WRITES_ENV`]. The gate runs on
     /// the forward op before anything is appended.
+    ///
+    /// ⚠ Both endpoints are refused if they begin with the `c2` reverse-edge sentinel
+    /// (see [`assert_relation_endpoints_are_not_reverse_keys`]), before anything is
+    /// appended.
     pub fn assert_relation(&mut self, rel: Relation) -> Result<u64> {
+        assert_relation_endpoints_are_not_reverse_keys(&rel.from_entity.path, &rel.to_entity.path)
+            .map_err(CatalogError::InvalidIdentifier)?;
         let from = rel.from_entity.path.clone();
         let to = rel.to_entity.path.clone();
         // The kind LABEL — see the note in `RelationOp::edge_key`. The reverse index
@@ -572,6 +666,10 @@ impl CatalogStore {
                  would match no edge and silently no-op. Known: {known:?}"
             )));
         }
+        // The same c2 reverse-key guard as `assert_relation`: a retraction is a forward
+        // c2 write too, and its tombstone is keyed by the target.
+        assert_relation_endpoints_are_not_reverse_keys(from_path, &to.path)
+            .map_err(CatalogError::InvalidIdentifier)?;
         let to_path = to.path.clone();
         let op = RelationOp {
             op_seq: 0,
@@ -706,13 +804,49 @@ impl CatalogStore {
     /// failure would make this store reject things the platform accepts. Extraction is
     /// *additive information about* a registration, never a gate on it.
     ///
-    /// The `Err` case is a storage failure, never an extraction failure.
+    /// The `Err` case is a storage or identifier failure (or the immutability refusal
+    /// below), never an extraction failure.
+    ///
+    /// # Immutability (§7 row 9)
+    ///
+    /// The [`Self::register`] rule is checked **first**, before extraction and before
+    /// any append:
+    ///
+    /// * same `(path, version)` + same `content_sha256` → idempotent no-op: nothing is
+    ///   appended to any dataset (no entity, type-index, relation or attribute row), and
+    ///   the result is `Registered { op_seq: <original>, relations: 0, attributes: 0 }`.
+    ///   The counts mean "appended **by this call**", which is what the type documents,
+    ///   so a replay honestly reports zero; the edges and attributes of the first call
+    ///   are still there and unchanged.
+    /// * a different `content_sha256` → `already exists:`, and nothing is appended.
+    ///
+    /// ⚠ **A replay does not heal a half-written registration.** A call that crashed
+    /// after the forward row but before its type-index row or all of its extraction
+    /// edges/attributes leaves a partial registration; a same-hash replay is still a
+    /// no-op (decided from the forward row alone) and reports zero counts, so the
+    /// missing rows stay missing. Archive + restore re-append the type-index row only.
+    /// Repair is deferred to the `tick()` repair pass (design §3.4).
+    ///
+    /// An extracted relation with an endpoint in the `c2` reverse-edge key space is
+    /// **dropped** (not counted) rather than failing the call half-way: extraction is
+    /// additive information and never a gate, and refusing it after the entity row
+    /// was appended would leave a half-registered entity.
     pub fn register_from_source(
         &mut self,
         entity: Entity,
         source: &str,
         extracted_at: i64,
     ) -> Result<Registered> {
+        assert_forward_path_is_not_a_synthetic_key(&entity.path)
+            .map_err(CatalogError::InvalidIdentifier)?;
+        if let Some(op_seq) = self.check_version_immutable(&entity)? {
+            return Ok(Registered {
+                op_seq,
+                relations: 0,
+                attributes: 0,
+            });
+        }
+
         let parent = entity.as_ref_pinned();
         let path = entity.path.clone();
         let entity_id = entity.entity_id;
@@ -720,10 +854,20 @@ impl CatalogStore {
         // Extract BEFORE the append, so a malformed source cannot leave a
         // half-registered entity with no edges and no record of why.
         let found = catalog_extract::find_references(source).unwrap_or_default();
-        let rels = catalog_extract::relations_from(&parent, &found, extracted_at);
+        let rels: Vec<Relation> = catalog_extract::relations_from(&parent, &found, extracted_at)
+            .into_iter()
+            .filter(|r| {
+                assert_relation_endpoints_are_not_reverse_keys(
+                    &r.from_entity.path,
+                    &r.to_entity.path,
+                )
+                .is_ok()
+            })
+            .collect();
         let attrs = catalog_extract::find_attributes(source, entity_id).unwrap_or_default();
 
-        let op_seq = self.register(entity)?;
+        // Checked above; nothing has been appended since (single writer).
+        let op_seq = self.append_registration(entity)?;
         let mut relations = 0;
         for r in rels {
             self.assert_relation(r)?;

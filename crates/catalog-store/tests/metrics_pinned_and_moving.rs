@@ -75,7 +75,7 @@ fn every_closed_label_value_is_pinned_and_then_moves() {
         }
     }
     println!(
-        "pinned series checked: {} (3 tick + 3 ingest + 3 skip), missing: {}",
+        "pinned series checked: {} (3 tick + 3 ingest + 4 skip), missing: {}",
         metrics::TICK_OUTCOMES.len() + metrics::INGEST_OUTCOMES.len() + metrics::SKIP_REASONS.len(),
         missing.len()
     );

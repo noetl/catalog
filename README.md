@@ -130,6 +130,12 @@ privileged surface gets no permissive default) and **403** on a missing, malform
 mismatched header. Reads are open — the catalog's inventory is the platform's own object
 list, and it is the *mutation* that is privileged.
 
+A registered `(path, version)` is **immutable**. Replaying `POST /api/catalog/objects` with
+the same content is an idempotent success that returns the original `op_seq`. The same
+`(path, version)` with different content is refused with **409** `already exists:`.
+Register a new version instead. Bulk ingest does not fail on such a file: it is reported
+as a `version conflict` skip in the run's accounting and the other files are catalogued.
+
 ⚠ **Every read returns the full set with its count, never a page.** A paginated default
 is how a partial answer passes for a complete one. The folds behind these endpoints
 returned `1 of 49`, `0 of 48`, `1 of 53` and `1 of 40` before they were keyed correctly —
