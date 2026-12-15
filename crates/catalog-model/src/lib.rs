@@ -98,6 +98,7 @@ pub mod pointer;
 pub mod publish;
 pub mod repository;
 pub mod revision;
+pub mod tag;
 pub mod typed;
 
 pub use attribute::{Attribute, AttributeValue};
@@ -127,6 +128,7 @@ pub use repository::{
 };
 pub use resource_type::ResourceType;
 pub use revision::{DigestStatus, RevisionView};
+pub use tag::{TagChange, TagHistoryEntry, TaggedPath, TaggedPaths};
 pub use typed::{
     Bundle, LockVersion, ModelError, Parts, PlaybookVersion, PublisherId, PublisherKey, ToolDef,
     TrustPolicy, WasmModule,

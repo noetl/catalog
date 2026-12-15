@@ -701,3 +701,70 @@ fn a_v1_reader_rejects_every_row_a_publish_writes() {
         println!("v1.0.1 rejects {what}: {err}");
     }
 }
+
+/// (6) PR 13: the rows a tag move and a tag removal write — the c3 `Set` of
+/// `sys.tag.<tag>` (a pinned `Ref`, `lang: None`), its live reverse row, the `Unset`
+/// and the reverse tombstone, each with the envelope actor. Built with the
+/// production row builders ([`CatalogStore::tag_set_rows`] /
+/// [`CatalogStore::tag_unset_rows`]), so they are exactly what `move_tag` /
+/// `remove_tag` append. No new persisted variant or field: the **current (release N)**
+/// shapes read every one of them, and the frozen v1.0.1 shapes reject every one —
+/// only because of the envelope actor (the same payload without it reads in v1.0.1).
+#[test]
+fn a_v1_reader_rejects_every_row_a_tag_move_or_removal_writes() {
+    use catalog_store::datasets::reverse_key;
+    use catalog_store::CatalogStore;
+    let [set, live] = CatalogStore::tag_set_rows("playbook", "a/parent", "prod", 3, 12, "token:t");
+    let [unset, tombstone] = CatalogStore::tag_unset_rows("a/parent", "prod", "token:t");
+    // The shapes this test relies on, as production writes them.
+    assert_eq!(
+        set.op,
+        AttributeOpKind::Set(Box::new(Attribute::new(
+            12,
+            "sys.tag.prod",
+            AttributeValue::Ref(EntityRef::pinned("playbook", "a/parent", 3)),
+        )))
+    );
+    for (row, want_live) in [(&live, true), (&tombstone, false)] {
+        assert_eq!(
+            row.op,
+            AttributeOpKind::Reverse {
+                index: reverse_key("sys.tag.prod"),
+                path: "a/parent".into(),
+                live: want_live,
+            }
+        );
+    }
+    assert_eq!(
+        unset.op,
+        AttributeOpKind::Unset {
+            name: "sys.tag.prod".into(),
+            lang: None,
+        }
+    );
+    let cases = [
+        ("tag Set row", set),
+        ("tag reverse row", live),
+        ("tag Unset row", unset),
+        ("tag reverse tombstone", tombstone),
+    ];
+    for (what, op) in cases {
+        assert_eq!(op.actor.as_deref(), Some("token:t"), "{what}");
+        assert!(op.is_v2(), "{what} must classify as v2");
+        let bytes = serde_json::to_string(&op).unwrap();
+        // The current (release N) reader reads it…
+        let back: AttributeOp = serde_json::from_str(&bytes).expect("current reader");
+        assert_eq!(back, op, "{what} must round-trip under the current reader");
+        // …and v1.0.1 cannot,
+        let err = serde_json::from_str::<v1::AttributeOp>(&bytes)
+            .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+        println!("v1.0.1 rejects {what}: {err}");
+        // …only because of the envelope: the same payload without it is v1-shaped.
+        let mut bare = op.clone();
+        bare.actor = None;
+        let bytes = serde_json::to_string(&bare).unwrap();
+        let old: v1::AttributeOp = serde_json::from_str(&bytes)
+            .unwrap_or_else(|e| panic!("v1.0.1 reads the bare {what} payload {bytes}: {e}"));
+        assert_eq!(serde_json::to_string(&old).unwrap(), bytes, "same bytes");
+    }
+}

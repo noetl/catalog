@@ -8,10 +8,13 @@ use crate::datasets::{
     TypeDataset, TypeOp,
 };
 use crate::fold_latest_by;
+use catalog_model::ids::{is_valid_tag_name, validate_tag_name};
 use catalog_model::revision::digest_of;
+use catalog_model::tag::{is_reserved_attribute_name, tag_attribute_name, tag_of_attribute_name};
 use catalog_model::{
-    canonical_digest, Attribute, CatalogError, CatalogPath, CatalogRef, CatalogRepository, Digest,
-    Entity, EntityRef, Lifecycle, PublishRequest, Published, Relation, ResourceType, RevisionView,
+    canonical_digest, Attribute, AttributeValue, CatalogError, CatalogPath, CatalogRef,
+    CatalogRepository, Digest, Entity, EntityRef, Lifecycle, PublishRequest, Published, Relation,
+    ResourceType, RevisionView, TagChange, TagHistoryEntry, TaggedPath, TaggedPaths,
     VersionSelector,
 };
 use ehdb_l0::{Dataset, FlushPolicy, L0Config, L0Engine, LocalFsSubstrate};
@@ -19,9 +22,9 @@ use ehdb_l0::{Dataset, FlushPolicy, L0Config, L0Engine, LocalFsSubstrate};
 // Moved to `catalog_model::repository` with the trait that returns them; re-exported at
 // their old path so `catalog_store::store::Registered` and friends keep compiling.
 pub use catalog_model::{PartCounts, Registered, Ticked};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long an unsealed part may sit before the sealer must take it.
@@ -187,6 +190,34 @@ pub struct CatalogStore {
     /// first tick after every open scans the whole c1 log once, and later ticks scan
     /// only what was appended since. See [`CatalogStore::tick`].
     repair_watermark: u64,
+    /// The in-memory candidate set of [`Self::paths_with_tag`] (PR 13): every
+    /// `(tag, path)` that has an actor-carrying forward `sys.tag.*` row in the c3
+    /// log, up to `watermark`. Empty at open; the first `paths_with_tag` after open
+    /// scans the c3 log once, later calls only what was appended since. Interior
+    /// mutability because it is a read-side cache filled by a read (`&self`).
+    tag_scan: Mutex<TagScan>,
+}
+
+/// See [`CatalogStore::tag_scan`].
+#[derive(Debug, Default)]
+struct TagScan {
+    /// The c3 `op_seq` through which the log has been scanned.
+    watermark: u64,
+    /// tag → paths with at least one actor-carrying forward row for it.
+    candidates: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// tag → (current revision or `None` when removed, the `op_seq` of the deciding
+/// forward row). See `CatalogStore::tag_state`.
+type TagState = BTreeMap<String, (Option<u32>, Option<u64>)>;
+
+/// One valid tag change read from a path's c3 forward rows (PR 13).
+struct TagEvent {
+    tag: String,
+    /// `Some(revision)` for a `Set`, `None` for an `Unset`.
+    to: Option<u32>,
+    actor: String,
+    op_seq: u64,
 }
 
 type Result<T> = std::result::Result<T, CatalogError>;
@@ -270,6 +301,100 @@ fn check_semver_reference(path: &str, v: &semver::Version) -> std::result::Resul
     Ok(())
 }
 
+/// **The reserved `sys.` namespace** (design §2.1, PR 13): a generic attribute write
+/// (`set_attribute`, `unset_attribute`, `unset_localized_attribute`, and the v1 HTTP
+/// attribute routes that call them) naming a `sys.*` attribute is refused with
+/// `invalid identifier:` (HTTP 400) **whatever the v2 gate says**, before anything is
+/// appended. Those names are written only by typed store operations (a tag by
+/// [`CatalogStore::move_tag`] / [`CatalogStore::remove_tag`]), so a generic write can
+/// neither forge nor erase one. v1 **reads** are unchanged: they keep showing every
+/// `sys.*` row.
+fn refuse_reserved_attribute_name(name: &str, what: &str) -> Result<()> {
+    if is_reserved_attribute_name(name) {
+        return Err(CatalogError::InvalidIdentifier(format!(
+            "attribute {name:?} is in the reserved `sys.` namespace (design/unified-catalog.md \
+             §2.1): it is written only by typed store operations (a tag by move_tag / \
+             remove_tag), never by a generic {what}"
+        )));
+    }
+    Ok(())
+}
+
+/// **Extraction never writes a `sys.*` row** (§2.1, PR 13): drop every extracted
+/// attribute in the reserved namespace (silently — extraction never gates a
+/// registration). Today's extractor prefixes every label with `labels.`, so this is
+/// a backstop against a future extractor; it is unit-tested directly.
+fn drop_reserved_extracted_attributes(attrs: Vec<Attribute>) -> Vec<Attribute> {
+    attrs
+        .into_iter()
+        .filter(|a| !is_reserved_attribute_name(&a.name))
+        .collect()
+}
+
+/// A tag must be selectable (§2.2, as PR 12's [`check_semver_reference`]): the exact
+/// reference `<path>@<tag>` must parse back ([`CatalogRef::parse`], including its
+/// 2048-byte limit) as `path` with a [`VersionSelector::Tag`] equal to `tag`.
+fn check_tag_reference(path: &str, tag: &str) -> std::result::Result<(), String> {
+    let reference = format!("{path}@{tag}");
+    let parsed = CatalogRef::parse(&reference).map_err(|e| {
+        format!("tag {tag:?} of {path:?} is not selectable as a catalog reference: {e}")
+    })?;
+    let same_path = parsed.path.as_ref().map(|p| p.as_str()) == Some(path);
+    let same_tag = matches!(&parsed.selector, VersionSelector::Tag(t) if t == tag);
+    if !same_path || !same_tag || parsed.expect.is_some() || parsed.resource_type.is_some() {
+        return Err(format!(
+            "tag {tag:?} of {path:?}: the reference does not parse back as that path at that tag"
+        ));
+    }
+    Ok(())
+}
+
+/// How a tag's state reads in messages: `absent` or `revision <n>`.
+fn tag_state_text(state: Option<u32>) -> String {
+    match state {
+        Some(r) => format!("revision {r}"),
+        None => "absent".to_string(),
+    }
+}
+
+/// The tag change one c3 forward row of `path` records, or `None` when the row is
+/// not a **trusted** tag row (PR 13, design §2.1):
+///
+/// * it carries the envelope `actor` — an actor-less `sys.tag.*` row can only have
+///   been written by a generic v1 write (older binaries did not refuse the reserved
+///   namespace), so it is forgeable and ignored;
+/// * its name is `sys.tag.<tag>` with a tag that passes [`validate_tag_name`];
+/// * it is language-neutral (`lang: None`);
+/// * a `Set` holds a **pinned** [`AttributeValue::Ref`] (revision > 0) to this same
+///   `path` — tags never cross paths. Any other `Set` is ignored (never treated as a
+///   removal).
+fn tag_event(path: &str, op: &AttributeOp) -> Option<TagEvent> {
+    let actor = op.actor.as_ref()?;
+    if op.path != path {
+        return None;
+    }
+    let (name, to) = match &op.op {
+        AttributeOpKind::Set(a) if a.lang.is_none() => match &a.value {
+            AttributeValue::Ref(r) if r.path == path => match r.version {
+                Some(v) if v > 0 => (a.name.as_str(), Some(v)),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        AttributeOpKind::Unset { name, lang: None } => (name.as_str(), None),
+        AttributeOpKind::Set(_)
+        | AttributeOpKind::Unset { .. }
+        | AttributeOpKind::Reverse { .. } => return None,
+    };
+    let tag = tag_of_attribute_name(name).filter(|t| is_valid_tag_name(t))?;
+    Some(TagEvent {
+        tag: tag.to_string(),
+        to,
+        actor: actor.clone(),
+        op_seq: op.op_seq,
+    })
+}
+
 /// The semver label recorded on an entity, if any.
 fn recorded_semver(e: &Entity) -> Option<&semver::Version> {
     e.meta.as_ref().and_then(|m| m.semver.as_ref())
@@ -328,6 +453,7 @@ impl CatalogStore {
             shard_count: cfg.shard_count,
             v2_writes: cfg.resolve_v2_writes(),
             repair_watermark: 0,
+            tag_scan: Mutex::new(TagScan::default()),
         })
     }
 
@@ -1518,6 +1644,523 @@ impl CatalogStore {
         out
     }
 
+    // --- v2 tags with compare-and-swap (PR 13) --------------------------------
+
+    /// **Move (or create) a tag: compare-and-swap** (design §2.1, §2.2, §3.2
+    /// `catalog.tag.moved`, §3.4 "tag move"; roadmap PR 13). Points `tag` on `path`
+    /// at `revision`, provided the tag's current state is exactly `expected`:
+    ///
+    /// * `expected: None` means "the tag must currently be **absent**" (create-only);
+    /// * `expected: Some(r)` means "it must currently point at revision `r`".
+    ///
+    /// Anything else is a conflict: `invalid state: tag compare-and-swap conflict:
+    /// expected <x>, found <y>` (a 409-style refusal; `catalog-api` would map the
+    /// `invalid state` prefix to 500 today, and PR 20's route must map it to 409), and
+    /// nothing is appended. **An unconditional move** is a read ([`Self::tags_of`])
+    /// followed by this call with the value read, retried on conflict.
+    ///
+    /// Checked in this order, under the single writer (`&mut self`); **every refusal
+    /// happens before any row is appended** (nothing is written to c1–c4):
+    ///
+    /// 1. **The v2 gate.** With v2 writes off: `invalid identifier: v2 write refused:
+    ///    a tag move …` (HTTP 400 class, as PR 6/11/12), whatever else is wrong.
+    /// 2. **Path:** a canonical [`CatalogPath`] (so never a `\u{1}` synthetic key).
+    /// 3. **Actor:** the shared rules of `validate_actor` (non-empty after trimming,
+    ///    at most [`MAX_ACTOR_BYTES`], no control characters; stored trimmed).
+    /// 4. **Tag, revision, reference** (`invalid identifier:`): `tag` passes
+    ///    [`validate_tag_name`] (`[a-z][a-z0-9._-]*`, at most 128 bytes, and never
+    ///    something that reads as another selector: `latest`, `3`, `1.2.3`, `v1`,
+    ///    `^1`, `sha256:…`); `revision` and an `expected: Some(r)` are not 0; and
+    ///    `<path>@<tag>` parses back as that path with a [`VersionSelector::Tag`]
+    ///    equal to `tag`, within the 2048-byte reference limit.
+    /// 5. **Existence:** `(path, revision)` has a `Registered` op, else `not found:`.
+    /// 6. **Target state** (`invalid state:`): a revision that is currently
+    ///    **archived** (a legacy archive, not restored) is refused — it is not
+    ///    resolvable (§2.2) — and so is one whose latest lifecycle is **Yanked**
+    ///    (§2.3: `Range`/`Latest` never pick it; pointing a tag at it is refused).
+    ///    `Draft`, `Published` and `Deprecated` targets are accepted. **Skipped for
+    ///    the no-op** (the tag already names `revision` and `expected` matches):
+    ///    nothing moves, so a tag that survived a later archive or yank of its
+    ///    revision can still be confirmed (and self-healed); a real move onto an
+    ///    archived or yanked revision is always refused.
+    /// 7. **Compare-and-swap** against [`Self::tags_of`] (see above).
+    /// 8. **Append**, forward row first (§3.4 crash ordering): the c3 `Set` of
+    ///    `sys.tag.<tag>` = `Ref(pinned(<recorded resource type>, path, revision))`
+    ///    (`lang: None`, `entity_id` of the target revision), then its reverse row
+    ///    (`live: true`) — both with the envelope `actor` (§2.1).
+    ///
+    /// **No-op.** Moving a tag to the revision it already names (with a matching
+    /// `expected`) appends no forward row and returns `changed: false` with the
+    /// existing row's `op_seq`. **Self-heal (§3.4, D6):** only on the no-op, when the
+    /// folded **actor-carrying** reverse row for `(tag, path)` is not live (a crash
+    /// between the two rows of an earlier call), this call appends only the
+    /// corrective reverse row (with `actor`) and reports `reverse_repaired: true`; a
+    /// second call appends nothing. Actor-less (forgeable) reverse rows are ignored
+    /// and never touched. A real change never reads the reverse index (it appends a
+    /// fresh reverse row anyway).
+    ///
+    /// **ASSUMPTIONS (owner sign-off, design §3.4 As built PR 13):** an existing tag
+    /// is **not** removed or moved by a later archive or yank of its revision — it
+    /// survives (and per the PR 8 resolver a tag on a yanked revision still resolves,
+    /// one on an archived revision does not). No `at` is taken or stored
+    /// (`AttributeOp` has no timestamp; the history is ordered by `op_seq`). Tags
+    /// never cross paths. `tick()` does not repair tag rows.
+    pub fn move_tag(
+        &mut self,
+        path: &str,
+        tag: &str,
+        revision: u32,
+        expected: Option<u32>,
+        actor: &str,
+    ) -> Result<TagChange> {
+        const WHAT: &str = "a tag move";
+        // 1. The gate, before anything else (and before any read).
+        if !self.v2_writes {
+            return Err(v2_write_refused(
+                "a tag move (`sys.tag.*` attribute rows carrying an envelope `actor`)",
+            ));
+        }
+        // 2.–4. Inputs.
+        let actor = Self::validate_tag_inputs(path, tag, expected, actor, WHAT)?;
+        if revision == 0 {
+            return Err(CatalogError::InvalidIdentifier(format!(
+                "{WHAT}: {path:?} revision 0 does not exist; revisions start at 1"
+            )));
+        }
+        // 5. Existence, 6. target state — over one read of the path's c1 history.
+        let ops: Vec<EntityOp> = self
+            .entities
+            .read_index_after(path, 0)
+            .map_err(from_ehdb)?
+            .into_iter()
+            .filter(|o| o.version == revision && !o.op.is_type_index())
+            .collect();
+        let Some(view) = RevisionView::fold(ops.iter().map(|o| &o.op)) else {
+            return Err(CatalogError::NotFound(format!(
+                "{path:?} revision {revision} is not registered; a tag must name a \
+                 registered revision"
+            )));
+        };
+        let state = self.tag_state(path)?;
+        let (current, current_seq) = state.get(tag).copied().unwrap_or((None, None));
+        // The no-op (the tag already names `revision` and `expected` matches): nothing
+        // moves, so the target-state check (6) is skipped — a tag that survived a later
+        // archive or yank of its revision can still be confirmed and self-healed.
+        let no_op = current == Some(revision) && expected == current;
+        if !no_op {
+            // 6. Target state — only for a real move.
+            if view.archived {
+                return Err(CatalogError::InvalidState(format!(
+                    "tag move refused: {path:?} revision {revision} is archived (a legacy \
+                     archive, not restored), so it is not resolvable; restore it first"
+                )));
+            }
+            if view.lifecycle.is_terminal() {
+                return Err(CatalogError::InvalidState(format!(
+                    "tag move refused: {path:?} revision {revision} is yanked; a tag may \
+                     not be pointed at a yanked revision"
+                )));
+            }
+            // 7. Compare-and-swap.
+            Self::compare_and_swap(path, tag, expected, current)?;
+        }
+        // 8. Append (or no-op + self-heal). Only the no-op reads the reverse index: a
+        // real change appends a fresh reverse row anyway.
+        if no_op {
+            let reverse_repaired = self.tag_reverse_state(tag, path)? != Some(true);
+            if reverse_repaired {
+                self.append_attribute(Self::tag_reverse_row(path, tag, true, &actor))?;
+            }
+            return Ok(TagChange {
+                op_seq: current_seq,
+                changed: false,
+                previous: current,
+                current,
+                reverse_repaired,
+            });
+        }
+        let [forward, reverse_row] = Self::tag_set_rows(
+            &view.entity.resource_type.to_lowercase(),
+            path,
+            tag,
+            revision,
+            view.entity.entity_id,
+            &actor,
+        );
+        let op_seq = self.append_attribute(forward)?;
+        self.append_attribute(reverse_row)?;
+        Ok(TagChange {
+            op_seq: Some(op_seq),
+            changed: true,
+            previous: current,
+            current: Some(revision),
+            reverse_repaired: false,
+        })
+    }
+
+    /// **Remove a tag: compare-and-swap** (§3.2 `catalog.tag.removed`, §3.4; PR 13).
+    ///
+    /// The same rule as [`Self::move_tag`]: the tag's current state must be exactly
+    /// `expected`, else `invalid state: tag compare-and-swap conflict: …` and nothing
+    /// is appended.
+    ///
+    /// * Tag **absent** and `expected: None`: an idempotent success, nothing
+    ///   appended, `changed: false`.
+    /// * Tag present and matching `Some(r)`: the c3 `Unset` of `sys.tag.<tag>`
+    ///   (`lang: None`), then the reverse tombstone (`live: false`), both with the
+    ///   envelope `actor`.
+    ///
+    /// Same check order as [`Self::move_tag`] minus the revision and target-state
+    /// steps: 1 gate (`… v2 write refused: a tag removal …`), 2 path, 3 actor, 4 tag
+    /// name / reference, 5 existence (the path has at least one `Registered` op, else
+    /// `not found:`), 7 compare-and-swap, 8 append. The same self-heal applies, only
+    /// on the absent branch: an absent tag whose actor-carrying reverse row still
+    /// reads live gets only the corrective tombstone (actor-less rows are ignored).
+    pub fn remove_tag(
+        &mut self,
+        path: &str,
+        tag: &str,
+        expected: Option<u32>,
+        actor: &str,
+    ) -> Result<TagChange> {
+        const WHAT: &str = "a tag removal";
+        if !self.v2_writes {
+            return Err(v2_write_refused(
+                "a tag removal (`sys.tag.*` attribute rows carrying an envelope `actor`)",
+            ));
+        }
+        let actor = Self::validate_tag_inputs(path, tag, expected, actor, WHAT)?;
+        let registered = self
+            .entities
+            .read_index_after(path, 0)
+            .map_err(from_ehdb)?
+            .iter()
+            .any(|o| matches!(o.op, EntityOpKind::Registered(_)));
+        if !registered {
+            return Err(CatalogError::NotFound(format!(
+                "{path:?} is not registered; it carries no tags"
+            )));
+        }
+        let state = self.tag_state(path)?;
+        let (current, current_seq) = state.get(tag).copied().unwrap_or((None, None));
+        Self::compare_and_swap(path, tag, expected, current)?;
+        // Only the absent branch reads the reverse index (a real removal appends a
+        // fresh tombstone anyway).
+        if current.is_none() {
+            let reverse_repaired = self.tag_reverse_state(tag, path)? == Some(true);
+            if reverse_repaired {
+                self.append_attribute(Self::tag_reverse_row(path, tag, false, &actor))?;
+            }
+            return Ok(TagChange {
+                op_seq: current_seq,
+                changed: false,
+                previous: None,
+                current: None,
+                reverse_repaired,
+            });
+        }
+        let [forward, tombstone] = Self::tag_unset_rows(path, tag, &actor);
+        let op_seq = self.append_attribute(forward)?;
+        self.append_attribute(tombstone)?;
+        Ok(TagChange {
+            op_seq: Some(op_seq),
+            changed: true,
+            previous: current,
+            current: None,
+            reverse_repaired: false,
+        })
+    }
+
+    /// Steps 2–4 of `move_tag` / `remove_tag` (revision 0 aside): returns the trimmed
+    /// actor. Every refusal is `invalid identifier:`.
+    fn validate_tag_inputs(
+        path: &str,
+        tag: &str,
+        expected: Option<u32>,
+        actor: &str,
+        what: &str,
+    ) -> Result<String> {
+        let bad = |m: String| CatalogError::InvalidIdentifier(m);
+        CatalogPath::parse(path).map_err(|e| bad(format!("{what}: {e}")))?;
+        // Redundant with the canonical-path rule (no control characters), kept as the
+        // same backstop every forward write has.
+        assert_forward_path_is_not_a_synthetic_key(path).map_err(bad)?;
+        assert_forward_path_is_not_a_reverse_key(path).map_err(bad)?;
+        let actor = validate_actor(actor, what)?;
+        validate_tag_name(tag).map_err(|e| bad(format!("{what}: {e}")))?;
+        check_tag_reference(path, tag).map_err(|e| bad(format!("{what}: {e}")))?;
+        if expected == Some(0) {
+            return Err(bad(format!(
+                "{what}: expected revision 0 can never match; use no expected revision for \
+                 \"the tag must be absent\""
+            )));
+        }
+        Ok(actor)
+    }
+
+    /// Step 7: the compare-and-swap itself.
+    fn compare_and_swap(
+        path: &str,
+        tag: &str,
+        expected: Option<u32>,
+        current: Option<u32>,
+    ) -> Result<()> {
+        if expected == current {
+            return Ok(());
+        }
+        Err(CatalogError::InvalidState(format!(
+            "tag compare-and-swap conflict: expected {}, found {} (tag {tag:?} on {path:?}); \
+             re-read the tag and retry",
+            tag_state_text(expected),
+            tag_state_text(current)
+        )))
+    }
+
+    /// **The rows of one tag move, in append order** (§3.4: forward first): the c3
+    /// `Set` of `sys.tag.<tag>` = `Ref(pinned(resource_type, path, revision))` and its
+    /// live reverse row, each with the envelope `actor` (§2.1). The single
+    /// definition, so tests write exactly what [`Self::move_tag`] writes. Public only
+    /// so the rollback-limit test (`tests/v1_reader_rejects_v2_records.rs`) checks the
+    /// production rows; it appends nothing and validates nothing.
+    #[doc(hidden)]
+    pub fn tag_set_rows(
+        resource_type: &str,
+        path: &str,
+        tag: &str,
+        revision: u32,
+        entity_id: i64,
+        actor: &str,
+    ) -> [AttributeOp; 2] {
+        [
+            AttributeOp {
+                op_seq: 0,
+                path: path.to_string(),
+                op: AttributeOpKind::Set(Box::new(Attribute::new(
+                    entity_id,
+                    tag_attribute_name(tag),
+                    AttributeValue::Ref(EntityRef::pinned(resource_type, path, revision)),
+                ))),
+                actor: Some(actor.to_string()),
+            },
+            Self::tag_reverse_row(path, tag, true, actor),
+        ]
+    }
+
+    /// **The rows of one tag removal, in append order**: the c3 `Unset` of
+    /// `sys.tag.<tag>` (`lang: None`) and the reverse tombstone, each with the
+    /// envelope `actor`. Public for the same reason as [`Self::tag_set_rows`].
+    #[doc(hidden)]
+    pub fn tag_unset_rows(path: &str, tag: &str, actor: &str) -> [AttributeOp; 2] {
+        [
+            AttributeOp {
+                op_seq: 0,
+                path: path.to_string(),
+                op: AttributeOpKind::Unset {
+                    name: tag_attribute_name(tag),
+                    lang: None,
+                },
+                actor: Some(actor.to_string()),
+            },
+            Self::tag_reverse_row(path, tag, false, actor),
+        ]
+    }
+
+    /// The reverse-index row of a tag (`\u{1}attr/sys.tag.<tag>` → `path`).
+    fn tag_reverse_row(path: &str, tag: &str, live: bool, actor: &str) -> AttributeOp {
+        AttributeOp {
+            op_seq: 0,
+            path: path.to_string(),
+            op: AttributeOpKind::Reverse {
+                index: crate::datasets::reverse_key(&tag_attribute_name(tag)),
+                path: path.to_string(),
+                live,
+            },
+            actor: Some(actor.to_string()),
+        }
+    }
+
+    /// The trusted tag changes recorded on `path`, in log (`op_seq`) order. See
+    /// [`tag_event`] for which rows are trusted.
+    fn tag_events(&self, path: &str) -> Result<Vec<TagEvent>> {
+        Ok(self
+            .attributes
+            .read_index_after(path, 0)
+            .map_err(from_ehdb)?
+            .iter()
+            .filter(|o| !o.op.is_reverse())
+            .filter_map(|o| tag_event(path, o))
+            .collect())
+    }
+
+    /// Every tag ever recorded on `path` → (current revision or `None` when removed,
+    /// the `op_seq` of the row deciding it). Folded per tag, latest wins.
+    fn tag_state(&self, path: &str) -> Result<TagState> {
+        let mut out = BTreeMap::new();
+        for e in self.tag_events(path)? {
+            out.insert(e.tag, (e.to, Some(e.op_seq)));
+        }
+        Ok(out)
+    }
+
+    /// The folded **actor-carrying** reverse row of `(tag, path)`: `Some(live)` of the
+    /// latest reverse row with an envelope `actor` for `path` under
+    /// `\u{1}attr/sys.tag.<tag>`, `None` when there is none. Actor-less reverse rows
+    /// (forgeable by a v1 write in an older binary) are ignored, as [`Self::tags_of`]
+    /// ignores actor-less forward rows, so the self-heal never touches them: healing
+    /// a forged row would make the v1 by-attribute read disagree with the v1
+    /// `attributes()` read, which still shows the forged forward row.
+    ///
+    /// Cost: one read of every row under the tag's reverse key (all paths), so it is
+    /// called only on the no-op branches of `move_tag` / `remove_tag`.
+    fn tag_reverse_state(&self, tag: &str, path: &str) -> Result<Option<bool>> {
+        let key = crate::datasets::reverse_key(&tag_attribute_name(tag));
+        Ok(self
+            .attributes
+            .read_index_after(&key, 0)
+            .map_err(from_ehdb)?
+            .into_iter()
+            .rev()
+            .filter(|o| o.actor.is_some())
+            .find_map(|o| match o.op {
+                AttributeOpKind::Reverse { path: p, live, .. } if p == path => Some(live),
+                AttributeOpKind::Reverse { .. }
+                | AttributeOpKind::Set(_)
+                | AttributeOpKind::Unset { .. } => None,
+            }))
+    }
+
+    /// **The tags of one path** (§3.3 "tags of a path"; PR 13): tag → revision, for
+    /// every tag currently on `path`.
+    ///
+    /// Folded per tag (latest wins, never `.last()` over the path) from the path's c3
+    /// forward rows, counting only **trusted** tag rows: `sys.tag.<tag>` with a valid
+    /// tag name, `lang: None`, the envelope `actor` present, and for a `Set` a pinned
+    /// `Ref` to this same path. A `sys.tag.*` row without an actor (forgeable by a
+    /// generic v1 write in older binaries) is ignored, so it can neither add, move nor
+    /// remove a tag here. Reads whatever the v2 gate says. v1 reads
+    /// ([`Self::attributes`], [`Self::resources_with_attribute`]) keep showing the raw
+    /// `sys.tag.*` rows unchanged.
+    pub fn tags_of(&self, path: &str) -> Result<BTreeMap<String, u32>> {
+        Ok(self
+            .tag_state(path)?
+            .into_iter()
+            .filter_map(|(tag, (rev, _))| rev.map(|r| (tag, r)))
+            .collect())
+    }
+
+    /// **Every path carrying `tag`, with the revision it names there** (§3.3 "paths
+    /// with tag"; PR 13) — the full set, never a page, sorted by path, as
+    /// `{tag, count, complete: true, items}` (§3.2 read rule).
+    ///
+    /// Candidates are every path the `\u{1}attr/sys.tag.<tag>` reverse index has ever
+    /// named (live **or** tombstoned) plus every path with an actor-carrying forward
+    /// row for the tag (an in-memory index of the c3 log, see [`TagScan`]: the first
+    /// call after open scans the c3 log once in bounded batches, later calls only
+    /// what was appended since). Each candidate is then **confirmed against
+    /// [`Self::tags_of`]**, so a stale, missing or forged reverse row — e.g. a crash
+    /// between a move's forward and reverse rows, even on a path's first tag — never
+    /// produces a wrong answer (D6). `tag` must be a valid tag name
+    /// ([`validate_tag_name`]), else `invalid identifier:`. Reads whatever the v2
+    /// gate says.
+    pub fn paths_with_tag(&self, tag: &str) -> Result<TaggedPaths> {
+        validate_tag_name(tag)
+            .map_err(|e| CatalogError::InvalidIdentifier(format!("paths with tag: {e}")))?;
+        let key = crate::datasets::reverse_key(&tag_attribute_name(tag));
+        let mut candidates: BTreeSet<String> = self
+            .attributes
+            .read_index_after(&key, 0)
+            .map_err(from_ehdb)?
+            .into_iter()
+            .filter_map(|o| match o.op {
+                AttributeOpKind::Reverse { path, .. } => Some(path),
+                AttributeOpKind::Set(_) | AttributeOpKind::Unset { .. } => None,
+            })
+            .collect();
+        candidates.extend(self.tag_scan_candidates(tag)?);
+        let mut items = Vec::new();
+        for path in candidates {
+            if let Some(revision) = self.tags_of(&path)?.get(tag).copied() {
+                items.push(TaggedPath { path, revision });
+            }
+        }
+        Ok(TaggedPaths {
+            tag: tag.to_string(),
+            count: items.len(),
+            complete: true,
+            items,
+        })
+    }
+
+    /// Bring the in-memory [`TagScan`] up to date with the c3 log and return the
+    /// paths with an actor-carrying forward row for `tag`.
+    fn tag_scan_candidates(&self, tag: &str) -> Result<BTreeSet<String>> {
+        let mut scan = self
+            .tag_scan
+            .lock()
+            .map_err(|_| CatalogError::Storage("tag scan cache lock poisoned".to_string()))?;
+        let from = scan.watermark;
+        let mut scanned_to = from;
+        for shard in 0..self.shard_count {
+            let mut cursor = from;
+            loop {
+                let batch = self
+                    .attributes
+                    .read_partition_after_limited(shard, cursor, REPAIR_SCAN_BATCH)
+                    .map_err(from_ehdb)?;
+                let full = batch.len() >= REPAIR_SCAN_BATCH;
+                for op in batch {
+                    cursor = cursor.max(op.op_seq);
+                    scanned_to = scanned_to.max(op.op_seq);
+                    if op.actor.is_none() {
+                        continue;
+                    }
+                    let name = match &op.op {
+                        AttributeOpKind::Set(a) => a.name.as_str(),
+                        AttributeOpKind::Unset { name, .. } => name.as_str(),
+                        AttributeOpKind::Reverse { .. } => continue,
+                    };
+                    if let Some(t) = tag_of_attribute_name(name) {
+                        scan.candidates
+                            .entry(t.to_string())
+                            .or_default()
+                            .insert(op.path.clone());
+                    }
+                }
+                if !full {
+                    break;
+                }
+            }
+        }
+        scan.watermark = scanned_to;
+        Ok(scan.candidates.get(tag).cloned().unwrap_or_default())
+    }
+
+    /// **The history of one tag on one path** (§3.2: "history = the c3 log itself";
+    /// PR 13): every trusted change, in `op_seq` order, as `{op_seq, from, to,
+    /// actor}` (`None` = absent). ⚠ No `at`: `AttributeOp` has no timestamp
+    /// (ASSUMPTION, design §3.2 As built PR 13). `tag` must be a valid tag name, else
+    /// `invalid identifier:`. Reads whatever the v2 gate says.
+    pub fn tag_history(&self, path: &str, tag: &str) -> Result<Vec<TagHistoryEntry>> {
+        validate_tag_name(tag)
+            .map_err(|e| CatalogError::InvalidIdentifier(format!("tag history: {e}")))?;
+        let mut current = None;
+        Ok(self
+            .tag_events(path)?
+            .into_iter()
+            .filter(|e| e.tag == tag)
+            .map(|e| {
+                let entry = TagHistoryEntry {
+                    op_seq: e.op_seq,
+                    from: current,
+                    to: e.to,
+                    actor: e.actor,
+                };
+                current = e.to;
+                entry
+            })
+            .collect())
+    }
+
     /// **The `tick()` repair pass** (§3.4; PR 12): re-derive the v2 index rows a
     /// crash between a publish's forward row and its synthetic rows left missing.
     /// Returns `(repaired, pending)`.
@@ -1727,8 +2370,14 @@ impl CatalogStore {
     /// leave the reverse index claiming a resource carries an attribute that the
     /// forward read says it does not, which is a contradiction between two stores
     /// and far worse to reason about.
+    ///
+    /// ⚠ **The reserved `sys.` namespace (§2.1, PR 13):** a `sys.*` name is refused
+    /// with `invalid identifier:` whatever the v2 gate says, and nothing is appended
+    /// (see [`refuse_reserved_attribute_name`]). Tags are written by
+    /// [`Self::move_tag`] only.
     pub fn set_attribute(&mut self, path: &str, attr: Attribute) -> Result<u64> {
         assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
+        refuse_reserved_attribute_name(&attr.name, "attribute write")?;
 
         // ⚠⚠ Validated HERE and deliberately NOT during extraction.
         //
@@ -1767,8 +2416,12 @@ impl CatalogStore {
     ///
     /// So extraction records what the document says, and an explicit write asserts a
     /// claim. A catalogue that only admits valid data cannot report invalid data.
+    ///
+    /// ⚠ Never reached with a `sys.*` name: [`Self::set_attribute`] refuses one and
+    /// [`Self::register_from_source`] drops one before calling this (§2.1, PR 13).
     fn set_attribute_unchecked(&mut self, path: &str, attr: Attribute) -> Result<u64> {
         assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
+        debug_assert!(!is_reserved_attribute_name(&attr.name));
         let name = attr.name.clone();
         let op = AttributeOp {
             // Assigned by the engine in `append_writer_assigned`; see
@@ -1791,8 +2444,12 @@ impl CatalogStore {
     /// index would only grow, and "which resources use this credential" would
     /// accumulate resources that stopped using it. That is a wrong answer that
     /// never self-corrects.
+    ///
+    /// ⚠ A `sys.*` name is refused (§2.1, PR 13), as on [`Self::set_attribute`]: a tag
+    /// is removed by [`Self::remove_tag`] only.
     pub fn unset_attribute(&mut self, path: &str, name: &str) -> Result<u64> {
         assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
+        refuse_reserved_attribute_name(name, "attribute removal")?;
         let op = AttributeOp {
             // Assigned by the engine in `append_writer_assigned`; see
             // `Dataset::assign_sort_key`. A placeholder here, never the real key.
@@ -2101,7 +2758,14 @@ impl CatalogStore {
                 .is_ok()
             })
             .collect();
-        let attrs = catalog_extract::find_attributes(source, entity_id).unwrap_or_default();
+        // ⚠ §2.1 (PR 13): an extracted attribute in the reserved `sys.` namespace is
+        // DROPPED, not written and not counted — extraction never gates a
+        // registration, and a document must not be able to forge a store-owned row
+        // (a `sys.tag.*` tag above all). Today's extractor emits no `sys.*` name; the
+        // filter is unit-tested directly (`drop_reserved_extracted_attributes`).
+        let attrs = drop_reserved_extracted_attributes(
+            catalog_extract::find_attributes(source, entity_id).unwrap_or_default(),
+        );
 
         // Checked above; nothing has been appended since (single writer).
         let op_seq = self.append_registration(entity)?;
@@ -2330,8 +2994,11 @@ impl CatalogStore {
     }
 
     /// Remove **one translation**, leaving the other languages and the neutral value.
+    ///
+    /// ⚠ A `sys.*` name is refused (§2.1, PR 13), as on [`Self::set_attribute`].
     pub fn unset_localized_attribute(&mut self, path: &str, name: &str, lang: &str) -> Result<u64> {
         assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
+        refuse_reserved_attribute_name(name, "localized attribute removal")?;
         let op = AttributeOp {
             op_seq: 0,
             path: path.to_string(),
@@ -3444,6 +4111,421 @@ mod tests {
             StoreConfig::new("/x").v2_writes,
             None,
             "default defers to the env"
+        );
+    }
+
+    // --- PR 13: tags --------------------------------------------------------
+
+    fn tag_reverse_count(s: &CatalogStore, tag: &str) -> usize {
+        attribute_op_count(s, &crate::datasets::reverse_key(&tag_attribute_name(tag)))
+    }
+
+    /// An actor-less `sys.tag.*` row (what a generic v1 write in an older binary
+    /// could append) and every other malformed tag row are ignored by the tag reads;
+    /// the v1 reads keep showing the raw rows (no v1 wire change).
+    #[test]
+    fn forged_or_malformed_tag_rows_are_ignored_by_the_tag_reads() {
+        use catalog_model::AttributeValue;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(true)).expect("open");
+        for v in [1, 2] {
+            s.register(v1_entity("a/f", v)).expect("register");
+        }
+        let set = |name: &str, r: EntityRef, lang: Option<&str>, actor: Option<&str>| {
+            let mut a = Attribute::new(1, name, AttributeValue::Ref(r));
+            a.lang = lang.map(str::to_string);
+            AttributeOp {
+                op_seq: 0,
+                path: "a/f".into(),
+                op: AttributeOpKind::Set(Box::new(a)),
+                actor: actor.map(str::to_string),
+            }
+        };
+        // The forged v1-style pair: no actor.
+        s.append_attribute(set(
+            "sys.tag.prod",
+            EntityRef::pinned("playbook", "a/f", 1),
+            None,
+            None,
+        ))
+        .expect("forge");
+        s.write_reverse("a/f", "sys.tag.prod", true)
+            .expect("forge reverse");
+        // Actor-carrying but malformed: cross-path, unpinned, localized, invalid name,
+        // and a non-Ref value.
+        for op in [
+            set(
+                "sys.tag.prod",
+                EntityRef::pinned("playbook", "a/other", 1),
+                None,
+                Some("t"),
+            ),
+            set(
+                "sys.tag.prod",
+                EntityRef::latest("playbook", "a/f"),
+                None,
+                Some("t"),
+            ),
+            set(
+                "sys.tag.prod",
+                EntityRef::pinned("playbook", "a/f", 0),
+                None,
+                Some("t"),
+            ),
+            set(
+                "sys.tag.prod",
+                EntityRef::pinned("playbook", "a/f", 1),
+                Some("de"),
+                Some("t"),
+            ),
+            set(
+                "sys.tag.Prod",
+                EntityRef::pinned("playbook", "a/f", 1),
+                None,
+                Some("t"),
+            ),
+            set(
+                "sys.tag.latest",
+                EntityRef::pinned("playbook", "a/f", 1),
+                None,
+                Some("t"),
+            ),
+            AttributeOp {
+                op_seq: 0,
+                path: "a/f".into(),
+                op: AttributeOpKind::Set(Box::new(Attribute::new(
+                    1,
+                    "sys.tag.prod",
+                    AttributeValue::Integer(1),
+                ))),
+                actor: Some("t".into()),
+            },
+        ] {
+            s.append_attribute(op).expect("gate on");
+        }
+        assert!(s.tags_of("a/f").unwrap().is_empty(), "every row is ignored");
+        assert_eq!(s.paths_with_tag("prod").unwrap().count, 0);
+        assert!(s.tag_history("a/f", "prod").unwrap().is_empty());
+        // v1 reads unchanged: they still show the raw rows.
+        assert!(s.attributes("a/f").unwrap().contains_key("sys.tag.prod"));
+        assert_eq!(
+            s.resources_with_attribute("sys.tag.prod").unwrap(),
+            vec!["a/f".to_string()]
+        );
+
+        // The self-heal ignores the forged actor-less live reverse row, as `tags_of`
+        // ignores the forged forward row: the idempotent removal of the (absent) tag
+        // appends nothing, so the v1 by-attribute read keeps agreeing with the v1
+        // `attributes()` read (both still show the forged `sys.tag.prod`).
+        let reverse_before = tag_reverse_count(&s, "prod");
+        let c = s
+            .remove_tag("a/f", "prod", None, "token:t")
+            .expect("idempotent");
+        assert!(!c.changed && !c.reverse_repaired, "{c:?}");
+        assert_eq!(tag_reverse_count(&s, "prod"), reverse_before);
+        assert_eq!(
+            s.resources_with_attribute("sys.tag.prod").unwrap(),
+            vec!["a/f".to_string()]
+        );
+
+        // The forged row does not make the tag "present" for the compare-and-swap.
+        let c = s
+            .move_tag("a/f", "prod", 2, None, "token:t")
+            .expect("create");
+        assert!(c.changed && c.previous.is_none());
+        // A forged actor-less reverse tombstone is ignored by the no-op self-heal
+        // too: the actor-carrying reverse row (live) decides, nothing is appended.
+        s.write_reverse("a/f", "sys.tag.prod", false)
+            .expect("forge tombstone");
+        let reverse_before = tag_reverse_count(&s, "prod");
+        let c = s
+            .move_tag("a/f", "prod", 2, Some(2), "token:t")
+            .expect("no-op");
+        assert!(!c.changed && !c.reverse_repaired, "{c:?}");
+        assert_eq!(tag_reverse_count(&s, "prod"), reverse_before);
+        // A later forged actor-less Unset cannot remove it.
+        s.append_attribute(AttributeOp {
+            op_seq: 0,
+            path: "a/f".into(),
+            op: AttributeOpKind::Unset {
+                name: "sys.tag.prod".into(),
+                lang: None,
+            },
+            actor: None,
+        })
+        .expect("forge unset");
+        assert_eq!(
+            s.tags_of("a/f").unwrap(),
+            BTreeMap::from([("prod".to_string(), 2)])
+        );
+        let items = s.paths_with_tag("prod").unwrap().items;
+        assert_eq!(
+            items,
+            vec![TaggedPath {
+                path: "a/f".into(),
+                revision: 2
+            }]
+        );
+        assert_eq!(s.tag_history("a/f", "prod").unwrap().len(), 1);
+    }
+
+    /// A crash between a tag op's forward row and its reverse row (simulated by
+    /// appending only the forward row of the production row builders): the reads stay
+    /// correct — even for a path's FIRST tag, which has no reverse row at all — the
+    /// next `move_tag` / `remove_tag` (a no-op included) appends only the corrective
+    /// reverse row, and a second call appends nothing.
+    #[test]
+    fn a_crash_between_the_forward_and_reverse_tag_rows_reads_correctly_and_self_heals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("s");
+        let open =
+            || CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(true)).expect("open");
+        let mut s = open();
+        for v in [1, 2] {
+            s.register(v1_entity("a/c", v)).expect("register");
+        }
+        s.register(v1_entity("a/d", 1)).expect("register");
+        s.move_tag("a/d", "prod", 1, None, "token:t")
+            .expect("healthy tag");
+
+        // Crash after the forward Set of a/c's first tag.
+        let [fwd, _] = CatalogStore::tag_set_rows("playbook", "a/c", "prod", 1, 1, "token:t");
+        s.append_attribute(fwd).expect("forward only");
+        let want = |s: &CatalogStore, items: &[(&str, u32)]| {
+            let got = s.paths_with_tag("prod").expect("paths_with_tag");
+            let want: Vec<TaggedPath> = items
+                .iter()
+                .map(|(p, r)| TaggedPath {
+                    path: p.to_string(),
+                    revision: *r,
+                })
+                .collect();
+            assert_eq!(got.items, want);
+            assert_eq!(got.count, want.len());
+            assert!(got.complete);
+        };
+        want(&s, &[("a/c", 1), ("a/d", 1)]);
+        // The v1 reverse read is short by one: the reverse row is missing.
+        assert_eq!(
+            s.resources_with_attribute("sys.tag.prod").unwrap(),
+            vec!["a/d"]
+        );
+        // A fresh open (empty scan cache) answers the same.
+        drop(s);
+        let mut s = open();
+        want(&s, &[("a/c", 1), ("a/d", 1)]);
+
+        // A no-op move self-heals only the reverse row…
+        let reverse_before = tag_reverse_count(&s, "prod");
+        let forward_before = attribute_op_count(&s, "a/c");
+        let c = s
+            .move_tag("a/c", "prod", 1, Some(1), "token:heal")
+            .expect("no-op");
+        assert!(!c.changed && c.reverse_repaired, "{c:?}");
+        assert_eq!(c.current, Some(1));
+        assert_eq!(
+            attribute_op_count(&s, "a/c"),
+            forward_before,
+            "no forward row"
+        );
+        assert_eq!(tag_reverse_count(&s, "prod"), reverse_before + 1);
+        let healed = s
+            .attributes
+            .read_index_after(&crate::datasets::reverse_key("sys.tag.prod"), 0)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(healed.actor.as_deref(), Some("token:heal"));
+        assert_eq!(
+            s.resources_with_attribute("sys.tag.prod").unwrap(),
+            vec!["a/c", "a/d"]
+        );
+        // …and a second call appends nothing.
+        let c = s
+            .move_tag("a/c", "prod", 1, Some(1), "token:heal")
+            .expect("no-op");
+        assert!(!c.changed && !c.reverse_repaired);
+        assert_eq!(tag_reverse_count(&s, "prod"), reverse_before + 1);
+        assert_eq!(attribute_op_count(&s, "a/c"), forward_before);
+
+        // Crash after the forward Unset of a removal: the reverse row is stale-live.
+        let [unset, _] = CatalogStore::tag_unset_rows("a/c", "prod", "token:t");
+        s.append_attribute(unset).expect("forward only");
+        want(&s, &[("a/d", 1)]);
+        assert_eq!(
+            s.resources_with_attribute("sys.tag.prod").unwrap(),
+            vec!["a/c", "a/d"]
+        );
+        // A conflicting call heals nothing and appends nothing.
+        let reverse_before = tag_reverse_count(&s, "prod");
+        assert!(s.remove_tag("a/c", "prod", Some(1), "token:x").is_err());
+        assert_eq!(tag_reverse_count(&s, "prod"), reverse_before);
+        // The idempotent removal of the (now absent) tag appends only the tombstone.
+        let c = s
+            .remove_tag("a/c", "prod", None, "token:heal")
+            .expect("idempotent");
+        assert!(!c.changed && c.reverse_repaired, "{c:?}");
+        assert_eq!(tag_reverse_count(&s, "prod"), reverse_before + 1);
+        assert_eq!(
+            s.resources_with_attribute("sys.tag.prod").unwrap(),
+            vec!["a/d"]
+        );
+        let c = s
+            .remove_tag("a/c", "prod", None, "token:heal")
+            .expect("idempotent");
+        assert!(!c.changed && !c.reverse_repaired);
+        assert_eq!(tag_reverse_count(&s, "prod"), reverse_before + 1);
+
+        // Crash in the middle of a move 1 → 2 (reverse already live): reads are right
+        // and nothing needs healing.
+        s.move_tag("a/c", "prod", 1, None, "token:t")
+            .expect("re-create");
+        let [fwd, _] = CatalogStore::tag_set_rows("playbook", "a/c", "prod", 2, 1, "token:t");
+        s.append_attribute(fwd).expect("forward only");
+        want(&s, &[("a/c", 2), ("a/d", 1)]);
+        let reverse_before = tag_reverse_count(&s, "prod");
+        let c = s
+            .move_tag("a/c", "prod", 2, Some(2), "token:t")
+            .expect("no-op");
+        assert!(!c.changed && !c.reverse_repaired);
+        assert_eq!(tag_reverse_count(&s, "prod"), reverse_before);
+    }
+
+    /// Real changes never consult the reverse index: whatever a crash left there
+    /// (missing or stale-live), a real move or removal appends exactly its two rows
+    /// and reports `reverse_repaired: false`, and the v1 reverse read ends up right
+    /// because the fresh reverse row is the latest.
+    #[test]
+    fn real_tag_changes_append_exactly_two_rows_whatever_the_reverse_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(true)).expect("open");
+        for v in [1, 2] {
+            s.register(v1_entity("a/c", v)).expect("register");
+        }
+        // Crash after the forward Set of the first tag: no reverse row at all.
+        let [fwd, _] = CatalogStore::tag_set_rows("playbook", "a/c", "prod", 1, 1, "token:t");
+        s.append_attribute(fwd).expect("forward only");
+        let (fwd_before, rev_before) =
+            (attribute_op_count(&s, "a/c"), tag_reverse_count(&s, "prod"));
+        let c = s
+            .move_tag("a/c", "prod", 2, Some(1), "token:t")
+            .expect("real move");
+        assert!(c.changed && !c.reverse_repaired, "{c:?}");
+        assert_eq!(attribute_op_count(&s, "a/c"), fwd_before + 1);
+        assert_eq!(tag_reverse_count(&s, "prod"), rev_before + 1);
+        assert_eq!(
+            s.resources_with_attribute("sys.tag.prod").unwrap(),
+            vec!["a/c"]
+        );
+        // Crash after the forward Unset: the reverse row is stale-live; a real
+        // re-create appends its two rows, no extra repair row.
+        let [unset, _] = CatalogStore::tag_unset_rows("a/c", "prod", "token:t");
+        s.append_attribute(unset).expect("forward only");
+        let (fwd_before, rev_before) =
+            (attribute_op_count(&s, "a/c"), tag_reverse_count(&s, "prod"));
+        let c = s
+            .move_tag("a/c", "prod", 1, None, "token:t")
+            .expect("re-create");
+        assert!(c.changed && !c.reverse_repaired, "{c:?}");
+        assert_eq!(attribute_op_count(&s, "a/c"), fwd_before + 1);
+        assert_eq!(tag_reverse_count(&s, "prod"), rev_before + 1);
+        // And a real removal: two rows, the tombstone is the latest reverse row.
+        let (fwd_before, rev_before) =
+            (attribute_op_count(&s, "a/c"), tag_reverse_count(&s, "prod"));
+        let c = s
+            .remove_tag("a/c", "prod", Some(1), "token:t")
+            .expect("remove");
+        assert!(c.changed && !c.reverse_repaired, "{c:?}");
+        assert_eq!(attribute_op_count(&s, "a/c"), fwd_before + 1);
+        assert_eq!(tag_reverse_count(&s, "prod"), rev_before + 1);
+        assert!(s
+            .resources_with_attribute("sys.tag.prod")
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The no-op on a revision archived or yanked after it was tagged is not refused
+    /// (nothing moves), so a crash-left missing reverse row still self-heals there.
+    #[test]
+    fn a_no_op_on_an_archived_or_yanked_tagged_revision_still_self_heals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(true)).expect("open");
+        for v in [1, 2] {
+            s.register(v1_entity("a/c", v)).expect("register");
+        }
+        // Tag `y` on 1 and `a` on 2, each crashed after the forward row.
+        for (tag, rev) in [("y", 1), ("a", 2)] {
+            let [fwd, _] = CatalogStore::tag_set_rows("playbook", "a/c", tag, rev, 1, "token:t");
+            s.append_attribute(fwd).expect("forward only");
+        }
+        s.transition_lifecycle(
+            "a/c",
+            1,
+            catalog_model::Lifecycle::yanked("cve").unwrap(),
+            None,
+            "token:t".into(),
+            1,
+        )
+        .expect("yank");
+        s.archive("a/c", 2, 2).expect("archive");
+        for (tag, rev) in [("y", 1), ("a", 2)] {
+            let before = tag_reverse_count(&s, tag);
+            let c = s
+                .move_tag("a/c", tag, rev, Some(rev), "token:heal")
+                .unwrap_or_else(|e| panic!("no-op {tag}: {e}"));
+            assert!(!c.changed && c.reverse_repaired, "{tag}: {c:?}");
+            assert_eq!(tag_reverse_count(&s, tag), before + 1);
+            let c = s
+                .move_tag("a/c", tag, rev, Some(rev), "token:heal")
+                .expect("second no-op");
+            assert!(!c.changed && !c.reverse_repaired, "{tag}: {c:?}");
+            assert_eq!(tag_reverse_count(&s, tag), before + 1);
+            assert_eq!(
+                s.resources_with_attribute(&tag_attribute_name(tag))
+                    .unwrap(),
+                vec!["a/c"]
+            );
+        }
+        // A real move onto them is still refused, appending nothing.
+        let before = attribute_op_count(&s, "a/c");
+        assert!(matches!(
+            s.move_tag("a/c", "y", 2, Some(1), "token:t"),
+            Err(CatalogError::InvalidState(_))
+        ));
+        assert!(matches!(
+            s.move_tag("a/c", "a", 1, Some(2), "token:t"),
+            Err(CatalogError::InvalidState(_))
+        ));
+        assert_eq!(attribute_op_count(&s, "a/c"), before);
+    }
+
+    /// The extraction filter itself (the integration test cannot reach it: today's
+    /// extractor prefixes every label with `labels.`).
+    #[test]
+    fn extracted_attributes_in_the_reserved_namespace_are_dropped() {
+        use catalog_model::AttributeValue;
+        let a = |name: &str| Attribute::new(1, name, AttributeValue::Flag(true));
+        let kept = drop_reserved_extracted_attributes(vec![
+            a("sys.tag.prod"),
+            a("labels.team"),
+            a("sys.x"),
+            a("sys."),
+            a("SYS.tag.prod"),
+            a("labels.sys.tag.prod"),
+            a("system.x"),
+        ]);
+        let names: Vec<&str> = kept.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "labels.team",
+                "SYS.tag.prod",
+                "labels.sys.tag.prod",
+                "system.x"
+            ]
         );
     }
 }
