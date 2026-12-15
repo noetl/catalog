@@ -19,6 +19,11 @@ fn yank(s: &mut CatalogStore) -> catalog_model::CatalogResult<u64> {
     )
 }
 
+/// PR 13: the tag writes resolve from the same setting (the default stays OFF).
+fn tag(s: &mut CatalogStore) -> catalog_model::CatalogResult<catalog_model::TagChange> {
+    s.move_tag("p/e", "prod", 1, None, "token:publish")
+}
+
 fn entity() -> Entity {
     Entity {
         resource_type: "playbook".into(),
@@ -58,6 +63,12 @@ fn the_environment_decides_only_when_there_is_no_override() {
         s.register(entity()).expect("v1 register");
         let e = yank(&mut s).expect_err("c1 gate off");
         assert!(e.to_string().contains("v2 write refused"), "{value:?}: {e}");
+        let e = tag(&mut s).expect_err("tag write off by default");
+        assert!(
+            e.to_string().contains("v2 write refused: a tag move"),
+            "{value:?}: {e}"
+        );
+        assert!(s.tags_of("p/e").unwrap().is_empty());
     }
 
     // "on" enables…
@@ -66,6 +77,8 @@ fn the_environment_decides_only_when_there_is_no_override() {
         let mut s = CatalogStore::open(&StoreConfig::new(root)).expect("open");
         assert!(s.v2_writes_enabled());
         s.assert_relation(produces()).expect("env on accepts");
+        // Tag first: a yanked revision can no longer be tagged.
+        tag(&mut s).expect("env on accepts a tag move");
         yank(&mut s).expect("env on accepts a lifecycle op");
     }
     // …but an explicit override wins over it.
@@ -73,6 +86,9 @@ fn the_environment_decides_only_when_there_is_no_override() {
     assert!(!s.v2_writes_enabled());
     assert!(s.assert_relation(produces()).is_err());
     assert!(yank(&mut s).is_err());
+    assert!(s
+        .remove_tag("p/e", "prod", Some(1), "token:publish")
+        .is_err());
 
     // And the env is read at OPEN: changing it later does not flip a live store.
     std::env::remove_var(V2_WRITES_ENV);

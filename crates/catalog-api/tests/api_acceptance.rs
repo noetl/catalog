@@ -1161,3 +1161,91 @@ async fn bulk_ingest_reports_a_changed_file_at_the_same_version_as_a_skip() {
     let (st, _) = call(&app, get("/api/catalog/objects/imm/ingest/b")).await;
     assert_eq!(st, StatusCode::OK);
 }
+
+/// **PR 13, design §2.1: the reserved `sys.` namespace.** The v1 attribute write
+/// routes refuse any `sys.*` name with 400 (whatever `CATALOG_V2_WRITES` says) and
+/// store nothing — a tag is written only by the typed `move_tag`/`remove_tag`. The v1
+/// reads are unchanged: a real tag (written by `move_tag`) still shows in
+/// `GET /api/catalog/attributes/{path}` and `GET /api/catalog/by-attribute`.
+#[tokio::test]
+async fn a_reserved_sys_attribute_is_refused_by_the_v1_write_routes_and_still_read() {
+    for gate in [false, true] {
+        let dir = tempfile::tempdir().expect("td");
+        let mut store =
+            CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(true)).expect("open");
+        store
+            .register(catalog_model::Entity {
+                resource_type: "playbook".into(),
+                path: "tags/p".into(),
+                version: 1,
+                entity_id: 7,
+                content: None,
+                content_sha256: "0".repeat(64),
+                archived_at: None,
+                meta: None,
+            })
+            .expect("register");
+        store
+            .move_tag("tags/p", "prod", 1, None, "token:publish")
+            .expect("tag");
+        drop(store);
+        // Reopen with the gate as this iteration says: the refusal does not depend on it.
+        let store =
+            CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(gate)).expect("open");
+        let app = router(ApiState::with_token(store, Some(TOKEN.to_string())));
+
+        for name in ["sys.tag.prod", "sys.tag.canary", "sys.semver.1.0.0", "sys."] {
+            let (st, body) = call(
+                &app,
+                post_auth(
+                    "/api/catalog/attributes",
+                    serde_json::json!({"path":"tags/p","name":name,"value":"x"}),
+                ),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "gate {gate}, POST {name}: {body}"
+            );
+            let msg = body.as_str().unwrap_or_default();
+            assert!(msg.contains("reserved `sys.` namespace"), "{msg}");
+            for q in [format!("name={name}"), format!("name={name}&lang=de")] {
+                let req = Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/catalog/attributes/tags/p?{q}"))
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .expect("req");
+                let (st, body) = call(&app, req).await;
+                assert_eq!(
+                    st,
+                    StatusCode::BAD_REQUEST,
+                    "gate {gate}, DELETE {q}: {body}"
+                );
+            }
+        }
+
+        // Nothing changed, and the v1 reads still show the real tag row.
+        let (st, b) = call(&app, get("/api/catalog/attributes/tags/p")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(b["count"], 1, "{b}");
+        let tag = &b["attributes"]["sys.tag.prod"];
+        assert_eq!(tag["value"]["type"], "ref", "{b}");
+        assert_eq!(tag["value"]["value"]["path"], "tags/p", "{b}");
+        assert_eq!(tag["value"]["value"]["version"], 1, "{b}");
+        let (st, b) = call(&app, get("/api/catalog/by-attribute?name=sys.tag.prod")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(b["count"], 1, "{b}");
+        // An ordinary attribute is still writable through the same route.
+        let (st, _) = call(
+            &app,
+            post_auth(
+                "/api/catalog/attributes",
+                serde_json::json!({"path":"tags/p","name":"labels.sys","value":"ok"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+}
