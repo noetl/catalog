@@ -20,8 +20,8 @@ use crate::{Attribute, AttributeValue};
 ///
 /// When `meta` is present, its `media_type` is [`MEDIA_TYPE_LOCK`] and its
 /// `canonical_digest` is the lock digest (the content is already canonical JSON,
-/// so the two digests coincide). Pure and in-memory: nothing records a lock
-/// (PR 14).
+/// so the two digests coincide). Pure and in-memory: the store records a lock
+/// (`CatalogStore::record_lock`, PR 14).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockVersion {
     pub revision: Revision,

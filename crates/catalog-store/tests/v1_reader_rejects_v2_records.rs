@@ -768,3 +768,114 @@ fn a_v1_reader_rejects_every_row_a_tag_move_or_removal_writes() {
         assert_eq!(serde_json::to_string(&old).unwrap(), bytes, "same bytes");
     }
 }
+
+/// (7) PR 14: the rows a `record_lock` writes. The lock entity is the publish rows
+/// of a `lock` (forward `Registered` with `meta` = lock+json / lock digest, its
+/// type-index row and its `\u{1}digest` row), and each `Resolved` edge is a c2
+/// `Asserted(DependsOn(spec), Resolved { at, lock })` row plus its `ReverseEdge`
+/// row, all with the envelope actor. Built with the production row builders
+/// ([`CatalogStore::publish_rows`], [`CatalogStore::resolved_edge_rows`]). No new
+/// persisted variant or field: the **current (release N)** shapes read every one,
+/// and the frozen v1.0.1 shapes reject every one.
+#[test]
+fn a_v1_reader_rejects_every_row_a_lock_record_writes() {
+    use catalog_model::lifecycle::MEDIA_TYPE_LOCK;
+    use catalog_model::{CatalogPath, Lock, LockEntry, Pinned, Revision};
+    use catalog_store::datasets::{digest_key, edge_to_key, type_key};
+    use catalog_store::CatalogStore;
+
+    // A real lock: a/parent@1 → a/child@2.
+    let pin = |path: &str, rev: u32| Pinned {
+        resource_type: "playbook".into(),
+        path: CatalogPath::parse(path).unwrap(),
+        revision: Revision(rev),
+        digest: Digest::sha256(path.as_bytes()),
+    };
+    let root = pin("a/parent", 1);
+    let lock = Lock::build(
+        root.clone(),
+        vec![
+            LockEntry {
+                pin: pin("a/child", 2),
+                required_by: vec![root.path.clone()],
+                constraint: dep().constraint,
+            },
+            LockEntry {
+                pin: root.clone(),
+                required_by: vec![],
+                constraint: Constraint::Any,
+            },
+        ],
+        vec![],
+        1_700_000_000_000_000,
+    )
+    .unwrap();
+    let content = lock.to_canonical_json().unwrap();
+    let digest = lock.digest().unwrap();
+    assert_eq!(catalog_model::canonical_digest(&content).unwrap(), digest);
+    let entity = Entity {
+        resource_type: "lock".into(),
+        path: "a/locks/parent".into(),
+        version: 1,
+        entity_id: 5,
+        content_sha256: digest.hex().to_string(),
+        content: Some(content),
+        archived_at: None,
+        meta: Some(VersionMeta::new(digest.clone(), MEDIA_TYPE_LOCK)),
+    };
+    let c1 = CatalogStore::publish_rows(entity, "token:publish");
+    assert_eq!(c1.len(), 3, "no semver: forward, type-index, digest");
+    let index_of = |o: &EntityOp| match &o.op {
+        EntityOpKind::TypeIndex { index, .. } => index.clone(),
+        other => panic!("not an index row: {other:?}"),
+    };
+    assert_eq!(index_of(&c1[1]), type_key("lock"));
+    assert_eq!(index_of(&c1[2]), digest_key(&digest));
+    for (what, op) in ["lock forward row", "lock type-index row", "lock digest row"]
+        .into_iter()
+        .zip(c1)
+    {
+        assert_eq!(op.actor.as_deref(), Some("token:publish"), "{what}");
+        assert!(op.is_v2(), "{what} must classify as v2");
+        let bytes = serde_json::to_string(&op).unwrap();
+        let back: EntityOp = serde_json::from_str(&bytes).expect("current reader");
+        assert_eq!(back, op, "{what} must round-trip under the current reader");
+        let err = serde_json::from_str::<v1::EntityOp>(&bytes)
+            .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+        println!("v1.0.1 rejects {what}: {err}");
+    }
+
+    let edge = Relation::new(
+        EntityRef::pinned("playbook", "a/parent", 1),
+        EntityRef::pinned("playbook", "a/child", 2),
+        RelationKind::DependsOn(dep()),
+        Provenance::Resolved {
+            at: 1_700_000_000_000_000,
+            lock: digest,
+        },
+    );
+    let [forward, reverse] = CatalogStore::resolved_edge_rows(edge.clone(), "token:publish");
+    assert_eq!(forward.op, RelationOpKind::Asserted(Box::new(edge)));
+    assert_eq!(
+        reverse.op,
+        RelationOpKind::ReverseEdge {
+            index: edge_to_key("a/child"),
+            from_path: "a/parent".into(),
+            kind: "depends_on".into(),
+            live: true,
+        }
+    );
+    for (what, op) in [
+        ("resolved edge forward row", forward),
+        ("resolved edge reverse row", reverse),
+    ] {
+        assert_eq!(op.actor.as_deref(), Some("token:publish"), "{what}");
+        assert!(op.is_v2(), "{what} must classify as v2");
+        let bytes = serde_json::to_string(&op).unwrap();
+        let back: RelationOp = serde_json::from_str(&bytes).expect("current reader");
+        assert_eq!(back, op, "{what} must round-trip under the current reader");
+        let err = serde_json::from_str::<v1::RelationOp>(&bytes)
+            .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+        println!("v1.0.1 rejects {what}: {err}");
+    }
+}

@@ -124,6 +124,62 @@ impl DepRole {
         DepRole::Credential,
         DepRole::ToolKind,
     ];
+
+    /// The snake_case wire tag (`"child_playbook"`, …), as serde writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DepRole::ChildPlaybook => "child_playbook",
+            DepRole::WasmPlugin => "wasm_plugin",
+            DepRole::McpServer => "mcp_server",
+            DepRole::AgentTool => "agent_tool",
+            DepRole::Bundle => "bundle",
+            DepRole::Dataset => "dataset",
+            DepRole::Credential => "credential",
+            DepRole::ToolKind => "tool_kind",
+        }
+    }
+
+    /// The resource types this role may resolve to (lowercase), the
+    /// **conservative** mapping the store applies when recording a lock
+    /// (design §2.6, PR 14; an owner sign-off item, §3.7):
+    ///
+    /// | role             | accepted resource types                |
+    /// |------------------|----------------------------------------|
+    /// | `child_playbook` | `playbook`                             |
+    /// | `wasm_plugin`    | `wasm_module`                          |
+    /// | `mcp_server`     | `mcp`                                  |
+    /// | `agent_tool`     | `tool`, `mcp`, `playbook`, `agent`     |
+    /// | `bundle`         | `bundle`                               |
+    /// | `dataset`        | `dataset`, `artifact`, `model`         |
+    /// | `credential`     | `credential`                           |
+    /// | `tool_kind`      | `tool`                                 |
+    pub fn accepted_resource_types(self) -> &'static [&'static str] {
+        match self {
+            DepRole::ChildPlaybook => &["playbook"],
+            DepRole::WasmPlugin => &["wasm_module"],
+            DepRole::McpServer => &["mcp"],
+            DepRole::AgentTool => &["tool", "mcp", "playbook", "agent"],
+            DepRole::Bundle => &["bundle"],
+            DepRole::Dataset => &["dataset", "artifact", "model"],
+            DepRole::Credential => &["credential"],
+            DepRole::ToolKind => &["tool"],
+        }
+    }
+
+    /// Whether a dependency with this role may resolve to a resource of type
+    /// `resource_type`, ASCII case-insensitively
+    /// ([`Self::accepted_resource_types`]). Pure; nothing else is consulted.
+    pub fn accepts_resource_type(self, resource_type: &str) -> bool {
+        self.accepted_resource_types()
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(resource_type))
+    }
+}
+
+impl std::fmt::Display for DepRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -181,9 +237,64 @@ mod tests {
         ];
         for (r, w) in DepRole::ALL.iter().zip(want) {
             assert_eq!(serde_json::to_string(r).unwrap(), format!("\"{w}\""));
+            assert_eq!(r.as_str(), w);
+            assert_eq!(r.to_string(), w);
             let back: DepRole = serde_json::from_str(&format!("\"{w}\"")).unwrap();
             assert_eq!(&back, r);
         }
+    }
+
+    /// The role → resource type mapping (PR 14) is pinned literally, both ways.
+    #[test]
+    fn role_resource_type_mapping_is_pinned() {
+        let table: [(DepRole, &[&str]); 8] = [
+            (DepRole::ChildPlaybook, &["playbook"]),
+            (DepRole::WasmPlugin, &["wasm_module"]),
+            (DepRole::McpServer, &["mcp"]),
+            (DepRole::AgentTool, &["tool", "mcp", "playbook", "agent"]),
+            (DepRole::Bundle, &["bundle"]),
+            (DepRole::Dataset, &["dataset", "artifact", "model"]),
+            (DepRole::Credential, &["credential"]),
+            (DepRole::ToolKind, &["tool"]),
+        ];
+        let universe = [
+            "playbook",
+            "wasm_module",
+            "mcp",
+            "tool",
+            "agent",
+            "bundle",
+            "dataset",
+            "artifact",
+            "model",
+            "credential",
+            "lock",
+            "publisher_key",
+            "trust_policy",
+            "",
+            "play book",
+        ];
+        for (role, accepted) in table {
+            assert_eq!(role.accepted_resource_types(), accepted, "{role}");
+            for t in universe {
+                assert_eq!(
+                    role.accepts_resource_type(t),
+                    accepted.contains(&t),
+                    "{role} vs {t:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn role_resource_type_check_ignores_ascii_case_only() {
+        assert!(DepRole::ChildPlaybook.accepts_resource_type("PlayBook"));
+        assert!(DepRole::WasmPlugin.accepts_resource_type("WASM_MODULE"));
+        assert!(DepRole::AgentTool.accepts_resource_type("Agent"));
+        assert!(!DepRole::ChildPlaybook.accepts_resource_type("dataset"));
+        assert!(!DepRole::ChildPlaybook.accepts_resource_type(" playbook"));
+        // Not Unicode case folding: the Kelvin sign is not `k`.
+        assert!(!DepRole::ChildPlaybook.accepts_resource_type("PLAYBOO\u{212A}"));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! [`Lock`]: the canonical, content-addressed record of one resolved closure
 //! (design/unified-catalog.md §2.6).
 //!
-//! Pure and in-memory. **Nothing here writes a lock** (`record_lock` and the
-//! `Provenance::Resolved` edges are PR 14); this module fixes the document's shape,
+//! Pure and in-memory. **Nothing here writes a lock** (the store's `record_lock`
+//! and its `Provenance::Resolved` edges, PR 14, do); this module fixes the document's shape,
 //! its invariants and its byte encoding, so the store and the API later persist
 //! and serve exactly what [`crate::deps::resolve()`] produced.
 //!
@@ -148,8 +148,15 @@ pub struct LockEntry {
     /// dependency with this constraint. Empty only for the root entry.
     pub required_by: Vec<CatalogPath>,
     /// What selected `pin`. For a dependency entry, the declaration's
-    /// constraint. For the root entry it is informational only: it records
-    /// the root reference (`Latest` → `any`, exact semver `v` → `=v` without
+    /// **effective** constraint, which the store (`CatalogStore::record_lock`,
+    /// PR 14) records: `{"revision":n}` for a declaration pinned by
+    /// `to_entity.version = n` (non-templated), whatever its spec's constraint
+    /// says; otherwise the spec's constraint. It can therefore differ from the
+    /// **original** `DependencySpec.constraint` carried by the matching
+    /// `Provenance::Resolved` edge (§2.6, §3.4).
+    ///
+    /// For the root entry it is informational only: it records the root
+    /// reference (`Latest` → `any`, exact semver `v` → `=v` without
     /// build metadata), and `pin` is authoritative.
     pub constraint: Constraint,
 }
