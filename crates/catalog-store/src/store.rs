@@ -196,6 +196,11 @@ pub struct CatalogStore {
     /// scans the c3 log once, later calls only what was appended since. Interior
     /// mutability because it is a read-side cache filled by a read (`&self`).
     tag_scan: Mutex<TagScan>,
+    /// The in-memory candidate set of [`Self::rdeps`] (PR 14): target path → every
+    /// source path with a forward `Asserted` `depends_on` / `invokes` row naming it in
+    /// the c2 log, up to `watermark`. Empty at open; filled by the first `rdeps` after
+    /// open (one c2 scan in bounded batches), then incrementally. Nothing persisted.
+    edge_scan: Mutex<graph::EdgeScan>,
 }
 
 /// See [`CatalogStore::tag_scan`].
@@ -221,6 +226,10 @@ struct TagEvent {
 }
 
 type Result<T> = std::result::Result<T, CatalogError>;
+
+// PR 14: dependency graph queries and lock recording. A child module so it can use
+// the private append points (and their gates) and folds of this one.
+mod graph;
 
 /// Convert EHDB's error into the catalog's, **variant for variant**.
 ///
@@ -454,6 +463,7 @@ impl CatalogStore {
             v2_writes: cfg.resolve_v2_writes(),
             repair_watermark: 0,
             tag_scan: Mutex::new(TagScan::default()),
+            edge_scan: Mutex::new(graph::EdgeScan::default()),
         })
     }
 

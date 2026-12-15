@@ -71,7 +71,11 @@
 //! its digest, entries in canonical topological order with the root last, and
 //! templated / optional-missing / remote-peer dependencies listed in
 //! `unresolvable` (§2.6). [`LockVersion`] is its typed facade. Pure and
-//! deterministic: nothing records a lock or writes a `Resolved` edge (PR 14).
+//! deterministic: nothing here records a lock or writes a `Resolved` edge; the
+//! store does (`CatalogStore::record_lock`, PR 14). The [`graph`] DTOs
+//! ([`DependencyClosure`], [`ReverseDependencies`], [`LockRecorded`], …) are the
+//! store's non-persisted answers to the closure, reverse-impact and lock-record
+//! calls.
 //!
 //! # Pointers and locators
 //!
@@ -90,6 +94,7 @@ mod resource_type;
 
 pub mod constraints;
 pub mod deps;
+pub mod graph;
 pub mod ids;
 pub mod lifecycle;
 pub mod noetl_types;
@@ -109,6 +114,10 @@ pub use deps::{
     Resolver, SelectError, UnresolvedDep, UnresolvedReason,
 };
 pub use entity::{Entity, EntityRef};
+pub use graph::{
+    DependencyClosure, GraphEdge, GraphMode, GraphNode, GraphNodeId, GraphUnresolved,
+    GraphUnresolvedReason, LockRecorded, ReverseDependencies,
+};
 pub use ids::{
     canonical_digest, parse_ref, CatalogPath, CatalogRef, Digest, DigestAlg, IdError, ParsedRef,
     Revision, SourceRef, VersionSelector,

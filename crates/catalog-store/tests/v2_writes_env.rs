@@ -24,6 +24,16 @@ fn tag(s: &mut CatalogStore) -> catalog_model::CatalogResult<catalog_model::TagC
     s.move_tag("p/e", "prod", 1, None, "token:publish")
 }
 
+/// PR 14: the lock record resolves from the same setting and refuses FIRST.
+fn lock(s: &mut CatalogStore) -> catalog_model::CatalogResult<catalog_model::LockRecorded> {
+    s.record_lock(
+        &catalog_model::CatalogRef::parse("p/e@1").unwrap(),
+        1,
+        "token:publish",
+        catalog_model::ResolveLimits::default(),
+    )
+}
+
 fn entity() -> Entity {
     Entity {
         resource_type: "playbook".into(),
@@ -69,6 +79,11 @@ fn the_environment_decides_only_when_there_is_no_override() {
             "{value:?}: {e}"
         );
         assert!(s.tags_of("p/e").unwrap().is_empty());
+        let e = lock(&mut s).expect_err("lock record off by default");
+        assert!(
+            e.to_string().contains("v2 write refused: a lock record"),
+            "{value:?}: {e}"
+        );
     }
 
     // "on" enables…
