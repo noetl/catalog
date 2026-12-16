@@ -125,6 +125,36 @@ pub struct Registered {
     pub attributes: usize,
 }
 
+/// The informational attribute ingest records a non-semver `metadata.version` under
+/// (roadmap PR 16, design §4.2). Attributes are per path, latest wins, so
+/// [`CatalogRepository::register_next_from_source`] **unsets** it when a new
+/// revision's attributes no longer carry it — otherwise the label of an older
+/// revision would read as the current one's.
+pub const METADATA_VERSION_ATTRIBUTE: &str = "labels.metadata_version";
+
+/// What one [`CatalogRepository::register_next_from_source`] did (roadmap PR 16).
+///
+/// The revision is **allocated by the store**, never taken from the document
+/// (`metadata.version` is at most a semver candidate, ADR-2). Nothing here is
+/// persisted; the rows written are the same v1 rows [`Registered`] describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisteredRevision {
+    /// The revision now holding the content: the newly allocated one, or — when
+    /// `deduplicated` — the path's latest recorded revision, which already held it.
+    pub revision: u32,
+    /// The forward op's sequence number — the latest revision's original one when
+    /// `deduplicated`.
+    pub op_seq: u64,
+    /// The latest recorded revision already held the same `content_sha256`, so nothing
+    /// at all was appended (no entity, type-index, relation or attribute row).
+    pub deduplicated: bool,
+    /// Relations appended to `c2` **by this call** (0 when `deduplicated`).
+    pub relations: usize,
+    /// Attributes **set** in `c3` by this call (0 when `deduplicated`). A stale
+    /// [`METADATA_VERSION_ATTRIBUTE`] unset is not counted here.
+    pub attributes: usize,
+}
+
 /// What one [`CatalogRepository::tick`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticked {
@@ -207,6 +237,43 @@ pub trait CatalogRepository {
         source: &str,
         extracted_at: i64,
     ) -> CatalogResult<Registered>;
+
+    /// Register `source` at the path's **next revision**, allocated by the store, and
+    /// record what extraction finds — the ingest write path (roadmap PR 16). The
+    /// entity's `version` field is **ignored**.
+    ///
+    /// One `&mut self` call (single writer), v1 rows only, no v2 gate involved: it
+    /// writes exactly what [`Self::register_from_source`] writes, at the allocated
+    /// revision.
+    ///
+    /// * An entity carrying `meta` is refused unconditionally (`invalid identifier:`,
+    ///   nothing appended), whether or not v2 writes are enabled: `meta` is written
+    ///   only by the gated publish path.
+    /// * The one-type-per-path rule (PR 10) first: another recorded type is a
+    ///   [`TypeConflict`] and nothing is appended.
+    /// * If the path's **latest** recorded revision (the highest number, archived or
+    ///   not) has the same `content_sha256`: a no-op that appends nothing and returns
+    ///   that revision with `deduplicated: true` (an archived one stays archived).
+    ///   Dedup is against the latest revision **only**, so content reverted to an
+    ///   older revision's (A → B → A) gets a new revision.
+    /// * Otherwise the next revision is `max + 1` over every recorded revision,
+    ///   skipping any number already carrying orphan archive/restore ops (the same
+    ///   allocation rule as publish), and the registration and extraction rows are
+    ///   appended; relations pin that revision.
+    ///
+    /// `informational` attributes are recorded with the extracted ones; an extracted
+    /// attribute of the same name wins. When a **new** revision is appended and its
+    /// attributes (extracted plus informational) carry no
+    /// [`METADATA_VERSION_ATTRIBUTE`] while the path currently has one, it is unset
+    /// (a v1 `Unset` row and a reverse tombstone), so the label never outlives the
+    /// revision it described. A deduplicated call appends nothing, unset included.
+    fn register_next_from_source(
+        &mut self,
+        entity: Entity,
+        source: &str,
+        extracted_at: i64,
+        informational: &[Attribute],
+    ) -> CatalogResult<RegisteredRevision>;
 
     /// Soft-delete one version. `at` is the archive timestamp.
     fn archive(&mut self, path: &str, version: u32, at: i64) -> CatalogResult<u64>;

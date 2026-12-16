@@ -95,13 +95,13 @@ fn every_scanned_file_is_either_registered_or_skipped_with_a_reason() {
             SkipReason::Unparseable(_) => "unparseable",
             SkipReason::NoMetadataPath => "no_metadata_path",
             SkipReason::NoKind => "no_kind",
-            // Needs recorded state, so it cannot occur on this fresh store; it is
-            // exercised by `reingest_immutability.rs` and `skip_reasons_are_all_pinned.rs`.
-            SkipReason::VersionConflict { .. } => "version_conflict",
             // Needs two documents sharing a path under different kinds (or recorded
             // state); exercised by `type_conflict_skip.rs` and
             // `skip_reasons_are_all_pinned.rs`.
             SkipReason::TypeConflict { .. } => "type_conflict",
+            // Needs two same-kind documents sharing a path; exercised by
+            // `reingest_immutability.rs` and `skip_reasons_are_all_pinned.rs`.
+            SkipReason::DuplicatePath { .. } => "duplicate_path",
         })
         .collect();
     println!("skip arms exercised: {reasons:?}");

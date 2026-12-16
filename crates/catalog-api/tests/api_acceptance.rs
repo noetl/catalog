@@ -1089,20 +1089,17 @@ async fn a_relation_endpoint_in_the_reverse_key_space_is_400() {
 }
 
 /// Bulk ingest over a file whose content changed while its `metadata.version` did not is
-/// a **200 with the accounting**, not a 409 and not an aborted run: the file is a
-/// `version conflict` skip naming `path@version` and the file, and every other file in
-/// the source is still catalogued.
+/// the path's **next revision** (roadmap PR 16: the store allocates the revision;
+/// `metadata.version` is never it). It used to be a `version conflict` skip. An
+/// unchanged file is counted in `registered` and in the additive `unchanged` field.
 #[tokio::test]
-async fn bulk_ingest_reports_a_changed_file_at_the_same_version_as_a_skip() {
+async fn bulk_ingest_registers_a_changed_file_as_the_next_revision() {
     let Api { app, _dir } = api();
     let dir = tempfile::tempdir().expect("td");
     let src = dir.path().join("objs");
     std::fs::create_dir_all(&src).expect("mkdir");
-    std::fs::write(
-        src.join("a.yaml"),
-        "kind: Playbook\nmetadata:\n  path: imm/ingest/a\n",
-    )
-    .expect("write");
+    let original = "kind: Playbook\nmetadata:\n  path: imm/ingest/a\n";
+    std::fs::write(src.join("a.yaml"), original).expect("write");
     let req = || {
         post_auth(
             "/api/catalog/ingest",
@@ -1113,13 +1110,21 @@ async fn bulk_ingest_reports_a_changed_file_at_the_same_version_as_a_skip() {
     let (st, first) = call(&app, req()).await;
     assert_eq!(st, StatusCode::OK, "{first}");
     assert_eq!(first["registered"], 1, "{first}");
+    assert_eq!(first["unchanged"], 0, "{first}");
+
+    let (st, same) = call(&app, req()).await;
+    assert_eq!(st, StatusCode::OK, "{same}");
+    assert_eq!(same["registered"], 1, "{same}");
+    assert_eq!(
+        same["unchanged"], 1,
+        "an unchanged file is a counted no-op: {same}"
+    );
+    assert_eq!(same["relations"], 0, "{same}");
+    assert_eq!(same["attributes"], 0, "{same}");
 
     // Change a.yaml without bumping metadata.version, and add a new file after it.
-    std::fs::write(
-        src.join("a.yaml"),
-        "kind: Playbook\nmetadata:\n  path: imm/ingest/a\nsecret_marker: changed\n",
-    )
-    .expect("write");
+    let changed = "kind: Playbook\nmetadata:\n  path: imm/ingest/a\nsecret_marker: changed\n";
+    std::fs::write(src.join("a.yaml"), changed).expect("write");
     std::fs::write(
         src.join("b.yaml"),
         "kind: Playbook\nmetadata:\n  path: imm/ingest/b\n",
@@ -1127,37 +1132,19 @@ async fn bulk_ingest_reports_a_changed_file_at_the_same_version_as_a_skip() {
     .expect("write");
 
     let (st, b) = call(&app, req()).await;
-    assert_eq!(
-        st,
-        StatusCode::OK,
-        "a conflict is accounting, not an error: {b}"
-    );
-    println!("ingest with conflict: {b}");
+    assert_eq!(st, StatusCode::OK, "{b}");
+    println!("ingest with a changed file: {b}");
     assert_eq!(b["scanned"], 2, "{b}");
-    assert_eq!(b["registered"], 1, "b.yaml still registers: {b}");
+    assert_eq!(b["registered"], 2, "{b}");
+    assert_eq!(b["unchanged"], 0, "{b}");
     assert_eq!(b["accounts_for_every_file"], true, "{b}");
-    let skipped = b["skipped"].as_array().expect("skipped");
-    assert_eq!(skipped.len(), 1, "{b}");
-    let origin = skipped[0]["origin"].as_str().unwrap_or_default();
-    let reason = skipped[0]["reason"].as_str().unwrap_or_default();
-    assert!(origin.ends_with("a.yaml"), "{origin}");
-    assert!(reason.starts_with("version conflict:"), "{reason}");
-    assert!(
-        reason.contains("imm/ingest/a@1") && reason.contains("a.yaml"),
-        "{reason}"
-    );
-    assert!(
-        !reason.contains("secret_marker"),
-        "never echoes content: {reason}"
-    );
+    assert_eq!(b["skipped"], serde_json::json!([]), "{b}");
 
-    // The original content of a still resolves; b was catalogued.
+    // The latest is revision 2 with the new content; revision 1 is intact.
     let (st, obj) = call(&app, get("/api/catalog/objects/imm/ingest/a")).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        obj["latest"]["content"],
-        "kind: Playbook\nmetadata:\n  path: imm/ingest/a\n"
-    );
+    assert_eq!(obj["latest"]["version"], 2, "{obj}");
+    assert_eq!(obj["latest"]["content"], changed);
     let (st, _) = call(&app, get("/api/catalog/objects/imm/ingest/b")).await;
     assert_eq!(st, StatusCode::OK);
 }

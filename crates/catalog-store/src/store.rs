@@ -12,13 +12,13 @@ use catalog_model::revision::digest_of;
 use catalog_model::{
     canonical_digest, Attribute, CatalogError, CatalogPath, CatalogRef, CatalogRepository, Digest,
     Entity, EntityRef, Lifecycle, PublishRequest, Published, Relation, ResourceType, RevisionView,
-    VersionSelector,
+    VersionSelector, METADATA_VERSION_ATTRIBUTE,
 };
 use ehdb_l0::{Dataset, FlushPolicy, L0Config, L0Engine, LocalFsSubstrate};
 
 // Moved to `catalog_model::repository` with the trait that returns them; re-exported at
 // their old path so `catalog_store::store::Registered` and friends keep compiling.
-pub use catalog_model::{PartCounts, Registered, Ticked};
+pub use catalog_model::{PartCounts, Registered, RegisteredRevision, Ticked};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -303,6 +303,30 @@ enum PublishPlan {
     Dedup { revision: u32, op_seq: u64 },
     /// Append a new revision.
     Append { revision: u32 },
+}
+
+/// The refusal when no revision above `max` can be allocated.
+fn revision_space_exhausted(path: &str, max: u32) -> CatalogError {
+    CatalogError::InvalidState(format!(
+        "{path:?}: the revision space is exhausted (revision {max} is u32::MAX, or \
+         every revision above it carries orphan archive/restore ops)"
+    ))
+}
+
+/// **The revision allocation rule** shared by `publish` (PR 12) and
+/// `register_next_from_source` (PR 16): the first revision above `max` (the highest
+/// recorded one, archived included; 0 for a fresh path) that is not `taken`, i.e. does
+/// not already carry forward ops. Only an orphan `Archived`/`Restored` op (from the
+/// permissive legacy `archive()`/`restore()`) can sit above `max`; a revision
+/// allocated there would be born archived, so it is skipped and stays a permanent
+/// hole (§2.3 As built (PR 12)).
+fn next_free_revision(path: &str, max: u32, taken: impl Fn(u32) -> bool) -> Result<u32> {
+    let exhausted = || revision_space_exhausted(path, max);
+    let mut v = max.checked_add(1).ok_or_else(exhausted)?;
+    while taken(v) {
+        v = v.checked_add(1).ok_or_else(exhausted)?;
+    }
+    Ok(v)
 }
 
 impl CatalogStore {
@@ -1266,19 +1290,10 @@ impl CatalogStore {
         // registered. A revision allocated there would be born archived, so
         // publish skips past it and import refuses it (P2, PR 12 review).
         let orphaned = |v: u32| per_version.contains_key(&v);
-        let exhausted = || {
-            CatalogError::InvalidState(format!(
-                "{path:?}: the revision space is exhausted (revision {max} is u32::MAX, or \
-                 every revision above it carries orphan archive/restore ops)"
-            ))
-        };
-        let expected = max.checked_add(1).ok_or_else(exhausted);
-        let next = expected.clone().and_then(|mut v| {
-            while orphaned(v) {
-                v = v.checked_add(1).ok_or_else(exhausted)?;
-            }
-            Ok(v)
-        });
+        let expected = max
+            .checked_add(1)
+            .ok_or_else(|| revision_space_exhausted(path, max));
+        let next = next_free_revision(path, max, orphaned);
 
         match import {
             None => {
@@ -2083,7 +2098,136 @@ impl CatalogStore {
                 attributes: 0,
             });
         }
+        self.append_with_extraction(entity, source, extracted_at, &[])
+    }
 
+    /// **Register `source` at the path's next revision** — the ingest write path
+    /// (roadmap PR 16; design §4.2 "the revision is allocated by the store"). The
+    /// entity's `version` field is **ignored**: `metadata.version` is never the
+    /// revision (ADR-2).
+    ///
+    /// Runs entirely inside this one `&mut self` call (the single writer, §3.4),
+    /// over **one** read of the path's forward history, and writes only the v1 rows
+    /// [`Self::register_from_source`] writes — no `meta`, no actor, no digest/semver
+    /// index row — so it needs no v2 gate and every row it writes is readable by a
+    /// v1.0.1 reader. In order, before any append:
+    ///
+    /// 1. the synthetic-key guard, and an **unconditional** refusal of an entity
+    ///    carrying `Entity.meta` ([`CatalogError::InvalidIdentifier`], nothing
+    ///    appended) — whether or not `CATALOG_V2_WRITES` is on. This method is
+    ///    v1-only by contract; a semver label or other `meta` is a gated publish
+    ///    (roadmap PR 20/21), never an ingest registration;
+    /// 2. the one-type-per-path rule (PR 10, [`Self::check_single_type`]): another
+    ///    recorded type is a [`catalog_model::TypeConflict`] and nothing is appended;
+    /// 3. **dedup against the latest revision only.** The recorded revisions are the
+    ///    raw per-version fold of every `Registered` op ([`Self::recorded_by_version`]
+    ///    — archived and restored revisions included, never [`Self::versions`]). If
+    ///    the highest one has the same `content_sha256`, nothing at all is appended
+    ///    (no entity, type-index, relation or attribute row) and that revision is
+    ///    returned with `deduplicated: true`; an archived one stays archived. Content
+    ///    equal to an **older** revision only (A → B → A) is a new revision — unlike
+    ///    publish, which dedups onto any eligible revision (owner sign-off, §3.7);
+    /// 4. allocation: `max + 1`, skipping orphan archive/restore slots
+    ///    ([`next_free_revision`], the publish rule);
+    /// 5. then exactly the `register_from_source` appends at that revision: forward
+    ///    row, type-index row, extracted relations (pinned to the new revision) and
+    ///    attributes, then the `informational` ones (an extracted attribute of the
+    ///    same name wins);
+    /// 6. a **stale label is cleared**: attributes are per path, latest wins, and a
+    ///    registration never unsets on its own — so when the new revision's
+    ///    attributes carry no [`METADATA_VERSION_ATTRIBUTE`] but the path currently
+    ///    has one, it is unset (the existing v1 `Unset` row plus reverse tombstone;
+    ///    v1 reads then see no value). Not counted in `attributes`.
+    ///
+    /// A store whose earlier ingests used `metadata.version` as the revision keeps
+    /// those revisions; the next changed file continues at `max + 1`.
+    pub fn register_next_from_source(
+        &mut self,
+        entity: Entity,
+        source: &str,
+        extracted_at: i64,
+        informational: &[Attribute],
+    ) -> Result<RegisteredRevision> {
+        assert_forward_path_is_not_a_synthetic_key(&entity.path)
+            .map_err(CatalogError::InvalidIdentifier)?;
+        // ⚠ Unconditional, NOT the gated `check_registration_meta`: with the gate on
+        // that would accept and persist `meta`, a v2 field, through a method whose
+        // contract is "v1 rows only, no gate".
+        if entity.meta.is_some() {
+            return Err(CatalogError::InvalidIdentifier(format!(
+                "{:?}: register_next_from_source writes v1 rows only and does not accept \
+                 `Entity.meta`; use publish (v2 writes) for metadata",
+                entity.path
+            )));
+        }
+        let ops = self
+            .entities
+            .read_index_after(&entity.path, 0)
+            .map_err(from_ehdb)?;
+        Self::check_single_type(&entity, &ops)?;
+        let recorded = Self::recorded_by_version(&ops);
+        if let Some((&revision, (op_seq, latest))) = recorded.iter().next_back() {
+            if latest.content_sha256 == entity.content_sha256 {
+                return Ok(RegisteredRevision {
+                    revision,
+                    op_seq: *op_seq,
+                    deduplicated: true,
+                    relations: 0,
+                    attributes: 0,
+                });
+            }
+        }
+        let max = recorded.keys().next_back().copied().unwrap_or(0);
+        let taken: std::collections::BTreeSet<u32> = ops
+            .iter()
+            .filter(|o| !o.op.is_type_index())
+            .map(|o| o.version)
+            .collect();
+        let revision = next_free_revision(&entity.path, max, |v| taken.contains(&v))?;
+        // Read before the append: the label the path carries *now*.
+        let had_label = self
+            .attributes(&entity.path)?
+            .contains_key(METADATA_VERSION_ATTRIBUTE);
+        let path = entity.path.clone();
+        let mut entity = entity;
+        entity.version = revision;
+        let (r, names) =
+            self.append_with_extraction_named(entity, source, extracted_at, informational)?;
+        if had_label && !names.contains(METADATA_VERSION_ATTRIBUTE) {
+            self.unset_attribute(&path, METADATA_VERSION_ATTRIBUTE)?;
+        }
+        Ok(RegisteredRevision {
+            revision,
+            op_seq: r.op_seq,
+            deduplicated: false,
+            relations: r.relations,
+            attributes: r.attributes,
+        })
+    }
+
+    /// The append half of [`Self::register_from_source`] and
+    /// [`Self::register_next_from_source`], after every check has passed: extract,
+    /// then forward row → type-index row → relations → attributes.
+    fn append_with_extraction(
+        &mut self,
+        entity: Entity,
+        source: &str,
+        extracted_at: i64,
+        informational: &[Attribute],
+    ) -> Result<Registered> {
+        self.append_with_extraction_named(entity, source, extracted_at, informational)
+            .map(|(r, _)| r)
+    }
+
+    /// [`Self::append_with_extraction`], also returning the names of the attributes it
+    /// set (extracted and informational).
+    fn append_with_extraction_named(
+        &mut self,
+        entity: Entity,
+        source: &str,
+        extracted_at: i64,
+        informational: &[Attribute],
+    ) -> Result<(Registered, std::collections::BTreeSet<String>)> {
         let parent = entity.as_ref_pinned();
         let path = entity.path.clone();
         let entity_id = entity.entity_id;
@@ -2101,7 +2245,17 @@ impl CatalogStore {
                 .is_ok()
             })
             .collect();
-        let attrs = catalog_extract::find_attributes(source, entity_id).unwrap_or_default();
+        let mut attrs = catalog_extract::find_attributes(source, entity_id).unwrap_or_default();
+        // Caller-supplied informational attributes (ingest's `labels.metadata_version`)
+        // come last, and never shadow an extracted attribute of the same name.
+        let extracted: std::collections::BTreeSet<String> =
+            attrs.iter().map(|a| a.name.clone()).collect();
+        attrs.extend(
+            informational
+                .iter()
+                .filter(|a| !extracted.contains(&a.name))
+                .cloned(),
+        );
 
         // Checked above; nothing has been appended since (single writer).
         let op_seq = self.append_registration(entity)?;
@@ -2110,6 +2264,8 @@ impl CatalogStore {
             self.assert_relation(r)?;
             relations += 1;
         }
+        let names: std::collections::BTreeSet<String> =
+            attrs.iter().map(|a| a.name.clone()).collect();
         let mut attributes = 0;
         for a in attrs {
             // ⚠ UNCHECKED, deliberately — see `set_attribute_unchecked`. Extraction
@@ -2119,11 +2275,14 @@ impl CatalogStore {
             self.set_attribute_unchecked(&path, a)?;
             attributes += 1;
         }
-        Ok(Registered {
-            op_seq,
-            relations,
-            attributes,
-        })
+        Ok((
+            Registered {
+                op_seq,
+                relations,
+                attributes,
+            },
+            names,
+        ))
     }
 
     // --- reads (folds) ------------------------------------------------------
@@ -2570,6 +2729,16 @@ impl CatalogRepository for CatalogStore {
         extracted_at: i64,
     ) -> Result<Registered> {
         CatalogStore::register_from_source(self, entity, source, extracted_at)
+    }
+
+    fn register_next_from_source(
+        &mut self,
+        entity: Entity,
+        source: &str,
+        extracted_at: i64,
+        informational: &[Attribute],
+    ) -> Result<RegisteredRevision> {
+        CatalogStore::register_next_from_source(self, entity, source, extracted_at, informational)
     }
 
     fn archive(&mut self, path: &str, version: u32, at: i64) -> Result<u64> {

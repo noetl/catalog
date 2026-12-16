@@ -117,10 +117,20 @@ Each reverse row carries a `live` flag (a tombstone); without it an unset/archiv
 `register` / `register_from_source` treat a `(path, version)` as immutable once written. The rule is checked before any append, and it is atomic only under the single writer:
 - **Same `content_sha256`:** an idempotent no-op. Nothing is appended to any dataset, and the original forward `op_seq` is returned.
 - **Different hash:** `already exists:` naming the path and version.
-- **Ingest:** a different hash is not a run failure. `catalog-ingest` records it as a `SkipReason::VersionConflict` (`path@version` + file, never content) and continues, so the accounting still balances.
+- **Ingest:** since roadmap PR 16 ingest never picks the version, so it never hits this refusal: it calls `register_next_from_source` (below). The `SkipReason::VersionConflict` skip and its `version_conflict` metric label were removed. A second file in one run declaring a `metadata.path` (and `kind`) an earlier file already claimed is a `SkipReason::DuplicatePath` skip (`duplicate_path`), and ingest declares a type only when the recorded declaration is absent or differs, so an unchanged re-run appends nothing to c1–c4.
 - **Not healed by a replay:** a registration that crashed after its forward row (type-index row or extraction rows missing) stays half-written under a same-hash replay. Archive + restore re-append the type-index row. The PR 12 `tick()` repair pass covers v2 publish/import rows only; repairing a half-written **v1** registration is still deferred (design §3.4).
 
 "Existing" is the latest `Registered` op for that version, folded per version, never `.last()` and never `versions()`, which drops archived and restored versions. **Archived versions count**: archiving never frees a version, and a same-hash replay does not restore it. ASSUMPTION (spec-literal): hash equality alone is the identity, so a same-hash replay with a different `entity_id` (or with the content projected away) is a **silent** no-op and the recorded entity wins. A same-hash replay under a different `resource_type` is refused by the PR 10 rule below, which runs first. No persisted format changed.
+
+### Store-allocated ingest revisions (roadmap PR 16)
+
+`register_next_from_source(entity, source, extracted_at, informational)` (on `CatalogRepository`; `CatalogStore` implements it) registers a document at its path's **next revision** and ignores `entity.version`. It runs inside one `&mut self` call, over one read of the path's forward history, and writes only v1 rows, so it needs no `CATALOG_V2_WRITES` and every row is readable by v1.0.1:
+- an entity carrying `Entity.meta` is refused unconditionally (`invalid identifier:`, nothing appended), with the gate off **and** on: `meta` is a v2 field, written only by publish;
+- the PR 10 type rule (refusal appends nothing); (refusal appends nothing);
+- if the path's **latest** recorded revision (highest number, archived included; the raw per-version fold, not `versions()`) has the same `content_sha256`: a no-op that appends nothing to c1–c4 and returns that revision with `deduplicated: true` (an archived one stays archived). Dedup is against the latest revision only, so A → B → A creates revision 3 (unlike publish);
+- otherwise `max + 1`, skipping orphan archive/restore slots exactly as `publish` does (one shared allocation function), then the same forward, type-index, edge and attribute rows as `register_from_source`. Relations pin the new revision. `informational` attributes (ingest's `labels.metadata_version`) are appended after the extracted ones and never shadow an extracted attribute of the same name. Because attributes are per path (latest wins), a new revision whose attributes carry no `labels.metadata_version` while the path has one unsets it (a v1 `Unset` row), so an older revision's label never reads as the current one's.
+
+Stores whose earlier ingests used `metadata.version` as the revision keep those revisions; the next changed file continues at `max + 1`. Attributes are per path, not per revision, so a fact recorded for an earlier revision (say `uses_credential.old_alias`) stays until it is unset; and content registered before PR 16 never gains the new `uses_tool`/`uses_credential` facts until it changes or a re-extraction pass exists (PR 17+).
 
 ### One resource type per path (roadmap PR 10)
 

@@ -1,10 +1,15 @@
 //! **Characterization tests for known gaps** (`design/unified-catalog.md` §7, roadmap
-//! row 2).
+//! row 2), now holding the flipped extract gap.
 //!
-//! ⚠ These tests assert **current behavior, which is wrong**. They are deliberately not
-//! `#[ignore]`d: each one pins today's answer so that the PR that fixes the gap has to
-//! flip it on purpose, in the same diff. When one of these fails, read the comment on it
-//! before "fixing" the test.
+//! ⚠ The `gap_*` tests assert **current behavior, which is wrong**. They are
+//! deliberately not `#[ignore]`d: each one pins today's answer so that the PR that fixes
+//! the gap has to flip it on purpose, in the same diff.
+//!
+//! No extract gaps remain in this file. Flipped so far: the sequence-form gap
+//! (`gap_sequence_form_tool_is_missing_from_uses_tool_facts`), now
+//! `sequence_form_tools_are_in_uses_tool_and_uses_credential_facts` (PR 16). The nested
+//! and depth-cap cases live in `tool_walk.rs`. The remaining `gap_*` test lives in
+//! `catalog-api`.
 
 use catalog_extract::{find_attributes, find_references};
 
@@ -41,31 +46,33 @@ fn attribute_names(src: &str) -> Vec<String> {
     v
 }
 
-/// **Gap: sequence-form tools are missing from `uses_tool` / `uses_credential`.**
-/// `collect_playbook_facts` reads only a mapping-form `tool:` on each top-level step, so
-/// a step whose `tool:` is a list yields **no** `uses_tool.*` and **no**
-/// `uses_credential.*` facts at all, even though reference extraction
-/// (`find_references`) does walk the same sequence.
+/// **Fixed (PR 16): sequence-form tools are in `uses_tool` / `uses_credential`.**
 ///
-/// FLIPPED BY PR 16 ("Extraction fixes"): expected afterwards are `uses_tool.http`,
-/// `uses_tool.playbook`, `uses_tool.postgres` and `uses_credential.gap_db_actor`.
+/// Was `gap_sequence_form_tool_is_missing_from_uses_tool_facts`: `collect_playbook_facts`
+/// read only a mapping-form `tool:` on each top-level step, so this step yielded no
+/// facts at all although `find_references` walked the same sequence. Both now share one
+/// walker.
 #[test]
-fn gap_sequence_form_tool_is_missing_from_uses_tool_facts() {
+fn sequence_form_tools_are_in_uses_tool_and_uses_credential_facts() {
     let got = attribute_names(SEQUENCE_FORM);
-    assert!(
-        got.is_empty(),
-        "CURRENT BEHAVIOR: a sequence-form tool yields no attributes at all; got {got:?}"
+    assert_eq!(
+        got,
+        vec![
+            "uses_credential.gap_db_actor".to_string(),
+            "uses_tool.http".to_string(),
+            "uses_tool.playbook".to_string(),
+            "uses_tool.postgres".to_string(),
+        ],
+        "every sequence-form tool item contributes its kind and its scalar alias"
     );
 
-    // Positive control: the reference walker does read the sequence form, so the
-    // document parses and the tool list is visible to the crate. The gap is in the
-    // facts collector only.
+    // The reference walker reads the same sequence (and still finds exactly the one
+    // child).
     let refs = find_references(SEQUENCE_FORM).expect("parse");
     let paths: Vec<&str> = refs.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths, vec!["gap/child"]);
 
-    // And the same tools in mapping form do produce facts, so the empty result above is
-    // about the shape, not the tool kinds.
+    // And the mapping form is unchanged.
     let mapping_form = r#"
 kind: Playbook
 metadata:

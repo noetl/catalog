@@ -47,9 +47,15 @@ pub const SKIP_REASONS: [&str; 5] = [
     "unparseable",
     "no_kind",
     "no_metadata_path",
-    "version_conflict",
     "type_conflict",
+    // Roadmap PR 16: a second file declaring a `metadata.path` (and `kind`) an
+    // earlier file of the same run already claimed. Keeps re-ingest idempotent.
+    "duplicate_path",
 ];
+
+// ⚠ `version_conflict` was removed by roadmap PR 16, with `SkipReason::VersionConflict`:
+// ingest no longer uses `metadata.version` as the revision, so a changed file is a new
+// revision and no document can produce that skip. Same reachability rule as below.
 
 // ⚠ `unknown_kind` was removed together with the kind allowlist. With every kind
 // accepted, no document can produce that skip — and a pinned label no code path can

@@ -701,3 +701,244 @@ fn a_v1_reader_rejects_every_row_a_publish_writes() {
         println!("v1.0.1 rejects {what}: {err}");
     }
 }
+
+// --- PR 16: what the ingest write path actually persists --------------------------
+
+/// Every record of one dataset, read raw from the log (every shard-0 row, forward and
+/// synthetic), with the store closed.
+fn raw_rows<D: ehdb_l0::Dataset>(root: &std::path::Path) -> Vec<D::Record> {
+    use ehdb_l0::{FlushPolicy, L0Config, L0Engine, LocalFsSubstrate};
+    let name = D::NAME;
+    let cfg = L0Config::for_dataset(name, root.join(name))
+        .with_shard_count(1)
+        .with_seal_max_age(Some(catalog_store::store::SEAL_MAX_AGE))
+        .with_flush(FlushPolicy::EveryAppend);
+    let sub = std::sync::Arc::new(
+        LocalFsSubstrate::new(root.join(name).join("substrate")).expect("substrate"),
+    );
+    let eng = L0Engine::<D>::open(cfg, sub).expect("engine");
+    eng.read_partition_after(0, 0).expect("raw read")
+}
+
+/// Decodes each row's persisted JSON with the frozen v1.0.1 type and checks it
+/// re-encodes to the same bytes. Returns how many rows were checked.
+fn assert_v1_reads<T: serde::Serialize, V: serde::de::DeserializeOwned + serde::Serialize>(
+    rows: &[T],
+    what: &str,
+) -> usize {
+    for row in rows {
+        let bytes = serde_json::to_string(row).unwrap();
+        let old: V = serde_json::from_str(&bytes)
+            .unwrap_or_else(|e| panic!("v1.0.1 must read this {what} row {bytes}: {e}"));
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            bytes,
+            "{what}: same bytes"
+        );
+    }
+    rows.len()
+}
+
+fn files_of(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).expect("read_dir").flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push((p.clone(), std::fs::read(&p).expect("read")));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for e in std::fs::read_dir(from).expect("read_dir").flatten() {
+        let dst = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_tree(&e.path(), &dst);
+        } else {
+            std::fs::copy(e.path(), &dst).expect("copy");
+        }
+    }
+}
+
+/// (6) PR 16: with `CATALOG_V2_WRITES` off, the rows the ingest write path
+/// (`register_next_from_source`: forward, type-index, extracted edges and their reverse
+/// rows, extracted and informational attributes and their reverse rows) persists over
+/// nested and sequence-form playbooks are **all** readable by the frozen v1.0.1 c1/c2/c3
+/// shapes — read raw from the log, not rebuilt. Done on a copy of the committed v1.0.1
+/// fixture store (whose own rows must stay readable too, and whose committed files are
+/// left byte-identical), continuing a fixture path at `max + 1`.
+#[test]
+fn a_v1_reader_reads_every_row_the_ingest_write_path_persists() {
+    use catalog_store::{
+        AttributeDataset, CatalogStore, EntityDataset, RelationDataset, StoreConfig,
+    };
+    let committed =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1_0_1_store");
+    let committed_before = files_of(&committed);
+    assert!(committed_before.len() >= 8, "fixture precondition");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("store");
+    copy_tree(&committed, &root);
+
+    let nested = r#"
+kind: Playbook
+metadata:
+  path: v1read/nested
+  version: "1.0"
+workflow:
+  - step: outer
+    tool:
+      - name: seq
+        kind: postgres
+        auth: v1read_alias
+      - name: loop
+        kind: iterator
+        task:
+          - step: inner
+            case:
+              - then:
+                  - tool: { kind: playbook, path: v1read/child }
+"#;
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../catalog-extract/tests/fixtures");
+    let mut docs: Vec<(String, String)> = vec![("v1read/nested".into(), nested.into())];
+    let mut names: Vec<_> = std::fs::read_dir(&fixtures)
+        .expect("fixtures")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    names.sort();
+    for p in names {
+        let body = std::fs::read_to_string(&p).expect("read");
+        let stem = p
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .replace('.', "_");
+        docs.push((format!("v1read/{stem}"), body));
+    }
+    assert_eq!(docs.len(), 7);
+
+    let (mut relations, mut attributes) = (0, 0);
+    {
+        let mut s = CatalogStore::open(&StoreConfig::new(&root).with_v2_writes(false))
+            .expect("open with the gate off");
+        assert!(!s.v2_writes_enabled());
+        let info = [Attribute::new(
+            0,
+            "labels.metadata_version",
+            AttributeValue::Text("1.0".into()),
+        )];
+        let mut register = |s: &mut CatalogStore, path: &str, body: &str, rt: &str| {
+            let e = Entity {
+                resource_type: rt.into(),
+                path: path.into(),
+                version: 0,
+                entity_id: 0,
+                content: Some(body.into()),
+                content_sha256: Digest::sha256(body.as_bytes()).hex().to_string(),
+                archived_at: None,
+                meta: None,
+            };
+            let r = s
+                .register_next_from_source(e, body, 1_765_000_000_000_000, &info)
+                .expect("register_next_from_source");
+            relations += r.relations;
+            attributes += r.attributes;
+            r
+        };
+        for (path, body) in &docs {
+            let rt = if body.contains("kind: Subscription") {
+                "subscription"
+            } else {
+                "playbook"
+            };
+            assert_eq!(register(&mut s, path, body, rt).revision, 1, "{path}");
+        }
+        // A changed file is revision 2; a fixture path continues at max + 1.
+        let edited = format!("{nested}# edited\n");
+        assert_eq!(
+            register(&mut s, "v1read/nested", &edited, "playbook").revision,
+            2
+        );
+        let parent_max = s
+            .revisions("fixtures/parent")
+            .expect("revisions")
+            .iter()
+            .map(|r| r.entity.version)
+            .max()
+            .expect("fixture parent has revisions");
+        let r = register(&mut s, "fixtures/parent", "v: next\n", "playbook");
+        assert_eq!(r.revision, parent_max + 1);
+        // Round 2: a new revision without `labels.metadata_version` (a semver or an
+        // absent `metadata.version`) unsets the stale label with a v1 `Unset` row.
+        let semver = edited.replace("version: \"1.0\"", "version: 1.2.3");
+        let e = Entity {
+            resource_type: "playbook".into(),
+            path: "v1read/nested".into(),
+            version: 0,
+            entity_id: 0,
+            content: Some(semver.clone()),
+            content_sha256: Digest::sha256(semver.as_bytes()).hex().to_string(),
+            archived_at: None,
+            meta: None,
+        };
+        let r = s
+            .register_next_from_source(e, &semver, 1_765_000_000_000_000, &[])
+            .expect("semver revision");
+        assert_eq!((r.revision, r.deduplicated), (3, false));
+        assert!(!s
+            .attributes("v1read/nested")
+            .expect("attrs")
+            .contains_key("labels.metadata_version"));
+    }
+    assert!(
+        relations >= 2 && attributes >= 10,
+        "rows were written: {relations} {attributes}"
+    );
+
+    let c1 = raw_rows::<EntityDataset>(&root);
+    let c2 = raw_rows::<RelationDataset>(&root);
+    let c3 = raw_rows::<AttributeDataset>(&root);
+    assert!(c1.iter().all(|o| !o.is_v2()) && c3.iter().all(|o| !o.is_v2()));
+    let n1 = assert_v1_reads::<_, v1::EntityOp>(&c1, "c1");
+    let n2 = assert_v1_reads::<_, v1::RelationOp>(&c2, "c2");
+    let n3 = assert_v1_reads::<_, v1::AttributeOp>(&c3, "c3");
+    let unsets: Vec<_> = c3
+        .iter()
+        .filter(|o| {
+            o.path == "v1read/nested"
+                && matches!(&o.op, AttributeOpKind::Unset { name, lang: None } if name == "labels.metadata_version")
+        })
+        .collect();
+    assert_eq!(
+        unsets.len(),
+        1,
+        "the stale-label unset is persisted once, as a v1 row"
+    );
+    let tombstones = c3
+        .iter()
+        .filter(|o| {
+            matches!(&o.op, AttributeOpKind::Reverse { path, live: false, .. } if path == "v1read/nested")
+        })
+        .count();
+    assert_eq!(tombstones, 1, "and its reverse tombstone");
+    println!("v1.0.1 read every raw row after the ingest path: c1={n1} c2={n2} c3={n3}");
+    let new_paths = c1.iter().filter(|o| o.path.starts_with("v1read/")).count();
+    assert!(
+        new_paths >= 2 * 8,
+        "forward + type-index rows of 8 registrations: {new_paths}"
+    );
+
+    // The committed fixture itself is untouched (it reopens identically:
+    // `v1_0_1_fixture_reopen.rs`).
+    assert_eq!(files_of(&committed), committed_before);
+}

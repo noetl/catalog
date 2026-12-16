@@ -1,15 +1,17 @@
 //! **Characterization tests for known gaps** (`design/unified-catalog.md` §7, roadmap
 //! row 2).
 //!
-//! ⚠ These tests assert **current behavior, which is wrong**. They are deliberately not
-//! `#[ignore]`d: each one pins today's answer so that the PR that fixes the gap has to
-//! flip it on purpose, in the same diff. When one of these fails, read the comment on it
-//! before "fixing" the test.
+//! ⚠ The `gap_*` tests assert **current behavior, which is wrong**. They are
+//! deliberately not `#[ignore]`d: each one pins today's answer so that the PR that fixes
+//! the gap has to flip it on purpose, in the same diff. When one of these fails, read the
+//! comment on it before "fixing" the test.
 //!
-//! The `extracted_at` gap lives here rather than in `catalog-extract` or
-//! `catalog-ingest`: both take the timestamp as a parameter, and the seconds come from
-//! the API handlers (`handlers.rs` `register_object` and `ingest`), so the API is the
-//! only place the unit bug is observable.
+//! One gap remains here: `gap_by_attribute_unauthenticated_answers_uses_credential_queries`
+//! (PR 21). Flipped so far: the `extracted_at` seconds gap
+//! (`gap_extracted_at_seconds_precision_on_register_with_extract`), now
+//! `extracted_at_is_epoch_micros_on_register_and_ingest` (PR 16). It lives here because
+//! the clock is read in the API handlers (`register_object`, `ingest`) and the CLI;
+//! `catalog-extract` and `catalog-ingest` take the timestamp as a parameter.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -72,11 +74,14 @@ fn post_auth(path: &str, body: serde_json::Value) -> Request<Body> {
         .expect("req")
 }
 
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs() as i64
+fn now_micros() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_micros(),
+    )
+    .expect("fits i64")
 }
 
 /// A playbook that invokes a child (one extracted relation) and uses a credential (one
@@ -160,19 +165,18 @@ async fn gap_by_attribute_unauthenticated_answers_uses_credential_queries() {
     assert_eq!(body["paths"], serde_json::json!(["gap/parent"]));
 }
 
-/// **Gap: `extracted_at` is stored in seconds.** `Provenance::Extracted { at }` is
-/// documented as epoch **micros** (`catalog-model/src/relation.rs`), but
-/// `register_object` (and `ingest`) pass `as_secs()`, so the stored value is a
-/// seconds timestamp.
-///
-/// FLIPPED BY PR 16 ("Extraction fixes"): `at` must be epoch microseconds, i.e. lie
-/// within `[before_secs * 1_000_000, after_secs * 1_000_000 + 999_999]`.
+/// **Fixed (PR 16): `extracted_at` is epoch microseconds.** Was
+/// `gap_extracted_at_seconds_precision_on_register_with_extract`:
+/// `Provenance::Extracted { at }` is documented as epoch **micros**
+/// (`catalog-model/src/relation.rs`), but `register_object` and `ingest` passed
+/// `as_secs()`. Both now stamp checked epoch microseconds (`catalog_ingest::now_micros`).
+/// Rows already written in seconds are left verbatim (no rewrite; §3.7).
 #[tokio::test]
-async fn gap_extracted_at_seconds_precision_on_register_with_extract() {
+async fn extracted_at_is_epoch_micros_on_register_and_ingest() {
     let Api { app, store, _dir } = api();
-    let before = now_secs();
+    let before = now_micros();
     register_parent(&app).await;
-    let after = now_secs();
+    let after = now_micros();
 
     let rels = store
         .lock()
@@ -186,9 +190,43 @@ async fn gap_extracted_at_seconds_precision_on_register_with_extract() {
             rels[0].discovered_by
         );
     };
+    assert!(at > 100_000_000_000_000, "micros, not seconds: {at}");
     assert!(
         (before..=after).contains(&at),
-        "CURRENT BEHAVIOR: extracted_at is epoch SECONDS; got {at}, expected within \
-         [{before}, {after}]"
+        "extracted_at is epoch MICROSECONDS; got {at}, expected within [{before}, {after}]"
+    );
+
+    // The bulk ingest route stamps micros too.
+    let src = tempfile::tempdir().expect("td");
+    std::fs::create_dir_all(src.path().join("objs")).expect("mkdir");
+    std::fs::write(
+        src.path().join("objs/a.yaml"),
+        PARENT.replace("gap/parent", "gap/ingested"),
+    )
+    .expect("write");
+    let before = now_micros();
+    let (st, b) = call(
+        &app,
+        post_auth(
+            "/api/catalog/ingest",
+            serde_json::json!({"source": format!("dir:{}", src.path().display()), "subpath": "objs"}),
+        ),
+    )
+    .await;
+    let after = now_micros();
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(b["registered"], 1, "{b}");
+    let rels = store
+        .lock()
+        .expect("lock")
+        .relations_from("gap/ingested")
+        .expect("relations_from");
+    assert_eq!(rels.len(), 1, "{rels:?}");
+    let Provenance::Extracted { at } = rels[0].discovered_by else {
+        panic!("{:?}", rels[0].discovered_by);
+    };
+    assert!(
+        at > 100_000_000_000_000 && (before..=after).contains(&at),
+        "{at}"
     );
 }

@@ -43,3 +43,5 @@ assert_eq!(store.latest("examples/hello")?.map(|e| e.version), Some(1));
 ```
 
 `CatalogStore` implements `CatalogRepository`. Prefer that trait (and `CatalogError` / `CatalogResult`) in application code so the caller does not have to name the EHDB-backed type.
+
+Roadmap PR 16 added a **required** trait method, `register_next_from_source(entity, source, extracted_at, informational) -> RegisteredRevision` (the store allocates the revision; ingest's write path). `CatalogStore` is the only implementor in this workspace; an out-of-tree implementor of `CatalogRepository` must add it, including its stale-label rule: when a new revision's attributes carry no `catalog_model::METADATA_VERSION_ATTRIBUTE` (`labels.metadata_version`) while the path has one, unset it. Pass `extracted_at` in epoch **microseconds** (`catalog_ingest::now_micros()`), as every in-tree producer now does.

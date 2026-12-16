@@ -21,8 +21,8 @@ fn label_of(r: &SkipReason) -> &'static str {
         SkipReason::Unparseable(_) => "unparseable",
         SkipReason::NoKind => "no_kind",
         SkipReason::NoMetadataPath => "no_metadata_path",
-        SkipReason::VersionConflict { .. } => "version_conflict",
         SkipReason::TypeConflict { .. } => "type_conflict",
+        SkipReason::DuplicatePath { .. } => "duplicate_path",
     }
 }
 
@@ -55,16 +55,16 @@ fn every_skip_reason_arm_is_pinned_and_every_pin_is_reachable() {
         SkipReason::Unparseable("x".into()),
         SkipReason::NoKind,
         SkipReason::NoMetadataPath,
-        SkipReason::VersionConflict {
-            path: "a/b".into(),
-            version: 1,
-            origin: "x.yaml".into(),
-        },
         SkipReason::TypeConflict {
             path: "a/b".into(),
             requested: "credential".into(),
             recorded: vec!["playbook".into()],
             origin: "x.yaml".into(),
+        },
+        SkipReason::DuplicatePath {
+            path: "a/b".into(),
+            first: "a.yaml".into(),
+            origin: "b.yaml".into(),
         },
     ];
     println!(
@@ -124,8 +124,10 @@ fn every_pinned_reason_is_reachable_from_a_real_ingestion() {
         "kind: Playbook\nmetadata:\n  name: x\n",
     );
 
-    // `version_conflict` needs recorded state: register `conflict/pb` once, then change
-    // its content without bumping `metadata.version`.
+    // `type_conflict` (PR 10) needs recorded state: register `conflict/pb` as a
+    // playbook once, then declare the same path under another kind. (A changed file at
+    // an unchanged `metadata.version` is no longer a skip — PR 16 removed
+    // `version_conflict` — it is the path's next revision.)
     write(
         &src,
         "pb/conflict.yaml",
@@ -134,29 +136,35 @@ fn every_pinned_reason_is_reachable_from_a_real_ingestion() {
     let mut store = CatalogStore::open(&StoreConfig::new(dir.path().join("store"))).expect("open");
     let seed = ingest(&mut store, &Source::Dir(src.clone()), "pb", 1).expect("seed ingest");
     assert_eq!(seed.registered, 1, "{}", seed.summary());
-    write(
-        &src,
-        "pb/conflict.yaml",
-        "kind: Playbook\nmetadata:\n  path: conflict/pb\nchanged: true\n",
-    );
-    // `type_conflict` (PR 10): `conflict/pb` is recorded as a playbook, so a document
-    // declaring the same path under another kind is refused.
+    std::fs::remove_file(src.join("pb/conflict.yaml")).expect("rm");
     write(
         &src,
         "pb/type_conflict.yaml",
         "kind: Credential\nmetadata:\n  path: conflict/pb\n  version: 2\n",
     );
+    // `duplicate_path` (PR 16): two files of one kind declaring one path in a single
+    // run. The first in scan order registers; the second is the skip.
+    write(
+        &src,
+        "pb/dup_a.yaml",
+        "kind: Playbook\nmetadata:\n  path: dup/pb\n",
+    );
+    write(
+        &src,
+        "pb/dup_b.yaml",
+        "kind: Playbook\nmetadata:\n  path: dup/pb\n  name: other\n",
+    );
     let res = ingest(&mut store, &Source::Dir(src), "pb", 2).expect("ingest");
     println!("{}", res.summary());
     assert!(res.accounts_for_every_file());
-    assert_eq!(res.registered, 0);
+    assert_eq!(res.registered, 1, "only dup_a registers");
 
     let produced: std::collections::BTreeSet<&str> =
         res.skipped.iter().map(|(_, r)| label_of(r)).collect();
     println!("reasons a real ingestion produced: {produced:?}");
     assert_eq!(
-        res.scanned, 5,
-        "the fixture must contain exactly one document per reason"
+        res.scanned, 6,
+        "the fixture must contain exactly one skipped document per reason, plus dup_a"
     );
     for l in metrics::SKIP_REASONS {
         assert!(

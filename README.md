@@ -133,10 +133,19 @@ list, and it is the *mutation* that is privileged.
 A registered `(path, version)` is **immutable**. Replaying `POST /api/catalog/objects` with
 the same content is an idempotent success that returns the original `op_seq`. The same
 `(path, version)` with different content is refused with **409** `already exists:`.
-Register a new version instead. Bulk ingest does not fail on such a file: it is reported
-as a `version conflict` skip in the run's accounting and the other files are catalogued.
-A same-content replay with a different `entity_id` is a silent no-op (the recorded one
-stays).
+Register a new version instead. A same-content replay with a different `entity_id` is a
+silent no-op (the recorded one stays).
+
+Bulk ingest (`catalog ingest`, `POST /api/catalog/ingest`) does not pick the version: since
+roadmap PR 16 the **store allocates the revision**. A changed file becomes its path's next
+revision (`max + 1`), and a file whose content equals its path's latest revision is a
+counted no-op (`unchanged`). Re-running over an unchanged source appends nothing. Two
+files declaring the same `metadata.path` and `kind` register only the first (in scan
+order); the others are `duplicate path` skips. `metadata.version` is never the revision:
+a non-semver value of at most 128 bytes is kept as the informational attribute
+`labels.metadata_version` (a longer one is not recorded), a full semver is not recorded
+as an attribute, and a new revision without one unsets the previous revision's label. Extraction timestamps (`Provenance::Extracted { at }`) are epoch
+**microseconds**; rows written before PR 16 keep their seconds values.
 
 A path has **one resource type** for its whole history. Registering an existing path
 under another type is refused with **409** `already exists: resource type conflict: …`,
