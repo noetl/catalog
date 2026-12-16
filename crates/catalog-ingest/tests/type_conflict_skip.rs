@@ -91,8 +91,8 @@ fn a_second_kind_on_a_recorded_path_is_a_type_conflict_skip_and_the_run_continue
 }
 
 /// The c4 type declaration a run makes must follow a **successful** registration. A
-/// file the store refuses — for `TypeConflict` or `VersionConflict` — appends nothing to
-/// c4, on the first run or any re-run.
+/// file the store refuses for a `TypeConflict` appends nothing to c4, on the first run or
+/// any re-run. (`VersionConflict` was removed by PR 16; see the last test.)
 ///
 /// Observed through the type listing: a refused new kind must not appear in it, and a
 /// refused known kind must not re-declare the type (the fold is latest-op-wins, so a
@@ -144,8 +144,11 @@ fn a_type_conflict_skip_declares_no_type_across_runs() {
     }
 }
 
+/// Was `a_version_conflict_skip_declares_no_type_across_runs`. Since PR 16 an edited
+/// file at an unchanged `metadata.version` is not refused at all: it is the path's next
+/// revision, and re-running over it is an `unchanged` no-op.
 #[test]
-fn a_version_conflict_skip_declares_no_type_across_runs() {
+fn an_edited_file_at_the_same_metadata_version_is_the_next_revision_not_a_skip() {
     let dir = tempfile::tempdir().expect("td");
     let first = dir.path().join("first");
     write(
@@ -162,19 +165,23 @@ fn a_version_conflict_skip_declares_no_type_across_runs() {
 
     let mut s = CatalogStore::open(&StoreConfig::new(dir.path().join("store"))).expect("open");
     ingest(&mut s, &Source::Dir(first), "pb", 1).expect("ingest");
-    // Sentinel flags noetl's seed would never declare for `playbook`.
-    s.declare_type(catalog_model::ResourceType::new("playbook", false, false))
-        .expect("declare sentinel");
-    let before = s.resource_types().expect("types");
 
-    for at in [2, 3] {
+    for (at, unchanged) in [(2, 0), (3, 1)] {
         let res = ingest(&mut s, &Source::Dir(edited.clone()), "pb", at).expect("ingest");
-        assert_eq!(res.registered, 0);
+        assert_eq!(res.registered, 1, "run at={at}: {}", res.summary());
+        assert_eq!(res.unchanged, unchanged, "run at={at}");
+        assert!(res.skipped.is_empty(), "{:?}", res.skipped);
         assert!(res.accounts_for_every_file());
-        assert!(matches!(
-            res.skipped.as_slice(),
-            [(_, SkipReason::VersionConflict { .. })]
-        ));
-        assert_eq!(s.resource_types().expect("types"), before, "run at={at}");
     }
+    let versions: Vec<u32> = s
+        .versions("p/v")
+        .expect("versions")
+        .iter()
+        .map(|e| e.version)
+        .collect();
+    assert_eq!(
+        versions,
+        vec![1, 2],
+        "the edit is revision 2; revision 1 is intact"
+    );
 }

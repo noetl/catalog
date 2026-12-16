@@ -45,6 +45,11 @@
 //! silently sees a fraction of the references — the defect
 //! [noetl/ai-meta#432](https://github.com/noetl/ai-meta/issues/432) found in the
 //! server's own walker, which missed **219 of 1,178** tool kinds across **59** files.
+//!
+//! Both readers here — the `Invokes` references and the `uses_tool.*` /
+//! `uses_credential.*` facts — go through **one** iterative, depth-capped walker (roadmap
+//! PR 16). Before that the facts read only a mapping-form `tool:` on top-level steps, the
+//! same partial-reader defect in miniature.
 
 #![forbid(unsafe_code)]
 
@@ -145,7 +150,7 @@ pub fn find_references(source: &str) -> Result<Vec<FoundReference>, serde_yaml::
         // as a playbook everywhere else too.
         _ => {
             if let Some(workflow) = doc.get(serde_yaml::Value::from("workflow")) {
-                walk_workflow(workflow, None, &mut out);
+                walk_workflow(workflow, &mut out);
             }
         }
     }
@@ -291,44 +296,168 @@ fn collect_subscription(doc: &serde_yaml::Value, out: &mut Vec<FoundReference>) 
 
 // ------------------------------------------------------------------------ playbook
 
-/// Recursive walk, shaped after `noetl/server`'s `collect_tool_kinds` so the two agree
-/// about what counts as a step — but reading **both** `tool:` shapes.
+/// How deep beneath `workflow:` the tool walker descends (the `workflow` value itself
+/// is depth 0).
 ///
-/// Walks the whole tree rather than only its top level: nested constructs (`iterator`,
-/// `task_sequence`) carry steps of their own, and a top-level-only scan would report a
-/// playbook with no dependencies while an inner step invoked three.
-fn walk_workflow(node: &serde_yaml::Value, step: Option<String>, out: &mut Vec<FoundReference>) {
-    match node {
-        serde_yaml::Value::Mapping(map) => {
-            let here = map
-                .get(serde_yaml::Value::from("step"))
-                .or_else(|| map.get(serde_yaml::Value::from("name")))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .or(step);
+/// A container at this depth is still read (its own `tool:` is still a tool
+/// position), but nothing beneath it is expanded: the branch is **truncated, never an
+/// error**. Extraction must not fail a registration the server accepts, and an
+/// unbounded walk over an adversarially deep document is the one way it could
+/// (roadmap PR 16). Real playbooks nest a handful of levels; 64 is far above any
+/// fixture in the corpus.
+pub const MAX_WALK_DEPTH: usize = 64;
 
-            if let Some(tool) = map.get(serde_yaml::Value::from("tool")) {
-                match tool {
-                    serde_yaml::Value::Sequence(items) => {
-                        for item in items {
-                            collect_tool(item, here.as_deref(), out);
+/// What the shared tool walker saw in one document's `workflow:` tree — the facts
+/// [`find_attributes`] records for a `kind: Playbook`, plus the denominators a corpus
+/// measurement needs.
+///
+/// Read with [`playbook_tool_facts`]. Nothing here is persisted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolFacts {
+    /// Tool positions visited: every mapping that is the value of a `tool:` key, or a
+    /// mapping item of a sequence-form `tool:`, anywhere beneath `workflow:` (up to
+    /// [`MAX_WALK_DEPTH`]). The denominator of `tools`.
+    pub positions: usize,
+    /// Distinct `kind`s of those tools, lowercased, sorted — one `uses_tool.<kind>`
+    /// fact each.
+    pub tools: std::collections::BTreeSet<String>,
+    /// Distinct credential aliases (a tool's own scalar, non-templated `auth:`,
+    /// trimmed), sorted — one `uses_credential.<alias>` fact each.
+    pub credentials: std::collections::BTreeSet<String>,
+    /// Whether some branch was deeper than [`MAX_WALK_DEPTH`] and was not walked.
+    pub truncated: bool,
+}
+
+/// The tool facts of a document's `workflow:` tree, whatever its `kind`.
+///
+/// [`find_attributes`] records these only for a `kind: Playbook` (document-kind
+/// handling is unchanged by PR 16); this function reports them for any document with a
+/// `workflow:`, so a measurement can print its denominators. `Err` only when the
+/// document does not parse; a document with no `workflow:` yields the default.
+pub fn playbook_tool_facts(source: &str) -> Result<ToolFacts, serde_yaml::Error> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(source)?;
+    Ok(tool_facts(&doc))
+}
+
+fn tool_facts(doc: &serde_yaml::Value) -> ToolFacts {
+    let mut facts = ToolFacts::default();
+    let Some(workflow) = doc.get(serde_yaml::Value::from("workflow")) else {
+        return facts;
+    };
+    facts.truncated = walk_tools(workflow, |_step, tool| {
+        if tool.as_mapping().is_none() {
+            return;
+        }
+        facts.positions += 1;
+        if let Some(k) = tool
+            .get(serde_yaml::Value::from("kind"))
+            .and_then(|v| v.as_str())
+        {
+            facts.tools.insert(k.to_lowercase());
+        }
+        if let Some(alias) = credential_alias(tool) {
+            facts.credentials.insert(alias);
+        }
+    });
+    facts
+}
+
+/// The credential alias a tool mapping's **own** `auth:` names, if it names one.
+///
+/// ⚠ Scalar strings only — see the safety note on [`collect_playbook_facts`]. A
+/// templated alias (`{{ db_credential }}`) names a binding, not a credential, so
+/// cataloguing it would assert a dependency on something that does not exist under
+/// that name. Nested `auth` beneath a tool (a mapping-form `auth:` carrying an alias,
+/// a `keychain[]`) is roadmap PR 17.
+fn credential_alias(tool: &serde_yaml::Value) -> Option<String> {
+    let alias = tool.get(serde_yaml::Value::from("auth"))?.as_str()?.trim();
+    (!alias.is_empty() && !alias.contains("{{")).then(|| alias.to_string())
+}
+
+/// **The one tool walker**, shared by reference extraction ([`find_references`]) and
+/// the playbook facts ([`find_attributes`]), so the two can never again disagree about
+/// what a tool is (roadmap PR 16: the facts read only a mapping-form `tool:` on
+/// top-level steps while the references walked the whole tree).
+///
+/// Shaped after `noetl/server`'s `collect_tool_kinds` so the two agree about what
+/// counts as a step — but reading **both** `tool:` shapes. A **tool position** is the
+/// value of a `tool` key in any mapping reached beneath `workflow` — through steps,
+/// `iterator`/`loop` bodies, `case`/`when`/`then`/`else`, `parallel`,
+/// `task_sequence`, `workbook[]`, anything: the walk enters every mapping value and
+/// every sequence item. A mapping value is one tool; a sequence value contributes each
+/// of its items (non-mapping items are passed too and carry nothing). Any other
+/// mapping that merely has a `kind` is **not** a tool, and an agent's `tools[]` is not
+/// interpreted here (roadmap PR 17).
+///
+/// `visit(step, tool)` is called in **document order** (pre-order: a mapping's own
+/// tools before anything beneath it), with the innermost enclosing `step:`/`name:`
+/// as `step` — exactly the order and step text the former recursive reference walker
+/// produced, so `Via::PlaybookTool` is unchanged.
+///
+/// A mapping or sequence: something [`walk_tools`] would descend into.
+fn is_container(v: &serde_yaml::Value) -> bool {
+    v.as_mapping().is_some() || v.as_sequence().is_some()
+}
+
+/// Iterative (an explicit stack), so document depth can never exhaust the call stack,
+/// and bounded by [`MAX_WALK_DEPTH`]: returns `true` when some branch was truncated.
+fn walk_tools<'a>(
+    workflow: &'a serde_yaml::Value,
+    mut visit: impl FnMut(Option<&str>, &'a serde_yaml::Value),
+) -> bool {
+    let mut truncated = false;
+    // (node, depth, inherited step name). Children are pushed in reverse so they pop
+    // in document order.
+    let mut stack: Vec<(&'a serde_yaml::Value, usize, Option<String>)> = vec![(workflow, 0, None)];
+    while let Some((node, depth, step)) = stack.pop() {
+        match node {
+            serde_yaml::Value::Mapping(map) => {
+                let here = map
+                    .get(serde_yaml::Value::from("step"))
+                    .or_else(|| map.get(serde_yaml::Value::from("name")))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or(step);
+
+                if let Some(tool) = map.get(serde_yaml::Value::from("tool")) {
+                    match tool {
+                        serde_yaml::Value::Sequence(items) => {
+                            for item in items {
+                                visit(here.as_deref(), item);
+                            }
                         }
+                        _ => visit(here.as_deref(), tool),
                     }
-                    _ => collect_tool(tool, here.as_deref(), out),
+                }
+
+                if depth >= MAX_WALK_DEPTH {
+                    truncated |= map.values().any(is_container);
+                    continue;
+                }
+                let first = stack.len();
+                for v in map.values() {
+                    stack.push((v, depth + 1, here.clone()));
+                }
+                stack[first..].reverse();
+            }
+            serde_yaml::Value::Sequence(seq) => {
+                if depth >= MAX_WALK_DEPTH {
+                    truncated |= seq.iter().any(is_container);
+                    continue;
+                }
+                for v in seq.iter().rev() {
+                    stack.push((v, depth + 1, step.clone()));
                 }
             }
-
-            for (_k, v) in map {
-                walk_workflow(v, here.clone(), out);
-            }
+            _ => {}
         }
-        serde_yaml::Value::Sequence(seq) => {
-            for v in seq {
-                walk_workflow(v, step.clone(), out);
-            }
-        }
-        _ => {}
     }
+    truncated
+}
+
+/// Every playbook reference beneath `workflow`, via the shared [`walk_tools`].
+fn walk_workflow(workflow: &serde_yaml::Value, out: &mut Vec<FoundReference>) {
+    walk_tools(workflow, |step, tool| collect_tool(tool, step, out));
 }
 
 /// One tool entry — mapping form, or one item of the sequence form.
@@ -392,6 +521,14 @@ fn collect_tool(tool: &serde_yaml::Value, step: Option<&str>, out: &mut Vec<Foun
 /// * `uses_credential.<alias>` — which resources need a given keychain alias. This is the
 ///   one with teeth: rotating `adiona_actor` means knowing the 49 playbooks that break.
 ///
+/// # Every tool position (roadmap PR 16)
+///
+/// The facts come from the same walker as the references ([`walk_tools`]): every
+/// tool position beneath `workflow`, mapping **and** sequence form, at any depth
+/// (nested steps, `case`/`then`/`else`, loop bodies, `task_sequence`, …). Until PR 16
+/// this read only a mapping-form `tool:` on each top-level step, so a sequence-form or
+/// nested tool yielded no fact at all.
+///
 /// # ⚠ The alias only, never a value
 ///
 /// `execution-model.md` is explicit that a playbook references a credential **by alias**
@@ -403,54 +540,19 @@ fn collect_tool(tool: &serde_yaml::Value, step: Option<&str>, out: &mut Vec<Foun
 ///
 /// Values are `true` rather than the alias name because the fact is membership: the
 /// attribute *name* carries which tool or alias, so a fold keyed by name answers "every
-/// resource using X" without scanning values.
+/// resource using X" without scanning values. Sets, because a playbook naming the same
+/// tool in nine steps is one fact about the playbook, not nine; sorted, because an
+/// unstable order would make every re-ingest look like a change.
 fn collect_playbook_facts(doc: &serde_yaml::Value, entity_id: i64, out: &mut Vec<Attribute>) {
-    let steps = match doc
-        .get(serde_yaml::Value::from("workflow"))
-        .and_then(|w| w.as_sequence())
-    {
-        Some(s) => s,
-        None => return,
-    };
-
-    // Sets, because a playbook naming the same tool in nine steps is one fact about the
-    // playbook, not nine. Sorted output keeps the attribute order stable across runs —
-    // an unstable order would make every re-ingest look like a change.
-    let mut tools: std::collections::BTreeSet<String> = Default::default();
-    let mut creds: std::collections::BTreeSet<String> = Default::default();
-
-    for step in steps {
-        let Some(tool) = step.get(serde_yaml::Value::from("tool")) else {
-            continue;
-        };
-        if let Some(k) = tool
-            .get(serde_yaml::Value::from("kind"))
-            .and_then(|v| v.as_str())
-        {
-            tools.insert(k.to_lowercase());
-        }
-        if let Some(auth) = tool.get(serde_yaml::Value::from("auth")) {
-            // ⚠ Scalar strings only. See the safety note above.
-            if let Some(alias) = auth.as_str() {
-                let alias = alias.trim();
-                // A templated alias (`{{ db_credential }}`) names a binding, not a
-                // credential, so cataloguing it would assert a dependency on something
-                // that does not exist under that name.
-                if !alias.is_empty() && !alias.contains("{{") {
-                    creds.insert(alias.to_string());
-                }
-            }
-        }
-    }
-
-    for t in tools {
+    let facts = tool_facts(doc);
+    for t in facts.tools {
         out.push(Attribute::new(
             entity_id,
             format!("uses_tool.{t}"),
             AttributeValue::Flag(true),
         ));
     }
-    for c in creds {
+    for c in facts.credentials {
         out.push(Attribute::new(
             entity_id,
             format!("uses_credential.{c}"),

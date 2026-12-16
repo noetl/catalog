@@ -16,6 +16,14 @@ use crate::ApiState;
 
 type ApiResult<T> = Result<T, (StatusCode, String)>;
 
+/// The extraction timestamp for `Provenance::Extracted { at }`: epoch
+/// **microseconds** (roadmap PR 16; it was seconds before). A clock that cannot be read
+/// as micros (before the epoch, or overflowing an `i64`) is a 500 naming the clock,
+/// never a silent 0.
+fn extracted_at() -> ApiResult<i64> {
+    catalog_ingest::now_micros().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 /// Map a store error onto a status a client can act on.
 ///
 /// ⚠ This returned a blanket **500** for everything, so a caller could not tell "you
@@ -250,10 +258,7 @@ pub async fn register_object(
     };
     let mut s = lock(&state)?;
     if req.extract && !body.is_empty() {
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let at = extracted_at()?;
         let r = s
             .register_from_source(entity, &body, at)
             .map_err(store_err)?;
@@ -800,7 +805,12 @@ pub struct IngestResult {
     pub source: String,
     /// **The denominator.** Files the walker considered.
     pub scanned: usize,
+    /// Includes `unchanged`, so `scanned == registered + skipped` holds.
     pub registered: usize,
+    /// Of `registered`, files whose content equalled their path's latest revision: a
+    /// no-op that appended nothing (roadmap PR 16; an **additive** wire field — every
+    /// earlier field keeps its name and meaning).
+    pub unchanged: usize,
     pub relations: usize,
     pub attributes: usize,
     pub skipped: Vec<SkipView>,
@@ -837,17 +847,14 @@ pub async fn ingest(
             ),
         )
     })?;
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let at = extracted_at()?;
 
     let res = {
         let mut s = lock(&state)?;
-        // ⚠ A changed file at an already-registered `(path, version)` is NOT an error
-        // here: ingest records it as a `version conflict` skip and continues (PR 9), so
-        // the caller gets the normal accounting with that skip in it. What can still
-        // fail is the source itself (unreadable dir, bad git ref) or the store.
+        // ⚠ A changed file is NOT an error here: the store allocates its next revision
+        // (PR 16), and a file recorded under another resource type is a `type conflict`
+        // skip, so the caller gets the normal accounting. What can still fail is the
+        // source itself (unreadable dir, bad git ref) or the store.
         catalog_ingest::ingest(&mut *s, &source, &req.subpath, at)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("ingest: {e}")))?
     };
@@ -859,6 +866,7 @@ pub async fn ingest(
         source: source.label(),
         scanned: res.scanned,
         registered: res.registered,
+        unchanged: res.unchanged,
         relations: res.relations,
         attributes: res.attributes,
         skipped: res

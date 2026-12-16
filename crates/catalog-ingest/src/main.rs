@@ -36,6 +36,8 @@ USAGE:
 NOTES:
   --source git:REPO@REF reads the REF, not the working tree. Prefer it: a stale
   checkout is the most reliable way to produce a confident zero.
+  ingest: the store allocates each path's revision; metadata.version is never it.
+  A changed file is the next revision, an unchanged one is counted as unchanged.
 ";
 
 fn main() -> ExitCode {
@@ -91,13 +93,6 @@ fn parse_source(spec: &str) -> Source {
     Source::Dir(PathBuf::from(spec))
 }
 
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 fn run(args: &[String]) -> Result<(), String> {
     match args[0].as_str() {
         "ingest" => {
@@ -111,8 +106,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 "subpath: {}",
                 if subpath.is_empty() { "<all>" } else { subpath }
             );
+            // Epoch MICROSECONDS (roadmap PR 16), checked: a clock before the epoch
+            // fails the run instead of stamping 0.
+            let at = catalog_ingest::now_micros().map_err(|e| format!("ingest: {e}"))?;
             let res =
-                ingest(&mut store, &source, subpath, now()).map_err(|e| format!("ingest: {e}"))?;
+                ingest(&mut store, &source, subpath, at).map_err(|e| format!("ingest: {e}"))?;
 
             // ⚠ The denominator first, always.
             println!("{}", res.summary());

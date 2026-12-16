@@ -123,7 +123,8 @@ pub use relation::{
     Cardinality, ForeignKey, Provenance, ReferentialAction, Relation, RelationKind,
 };
 pub use repository::{
-    CatalogError, CatalogRepository, CatalogResult, PartCounts, Registered, Ticked, TypeConflict,
+    CatalogError, CatalogRepository, CatalogResult, PartCounts, Registered, RegisteredRevision,
+    Ticked, TypeConflict, METADATA_VERSION_ATTRIBUTE,
 };
 pub use resource_type::ResourceType;
 pub use revision::{DigestStatus, RevisionView};

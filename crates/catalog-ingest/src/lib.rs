@@ -29,6 +29,13 @@
 //! while `origin/main` carries **53** `adiona/playbooks/*.yaml`. The checkout was on a
 //! side branch, 41 commits behind. A stale working tree is the single most reliable way
 //! to produce a confident zero, so ingestion names the ref it read and reports it.
+//!
+//! # Revisions are the store's (roadmap PR 16)
+//!
+//! Ingest registers through [`CatalogRepository::register_next_from_source`]: the store
+//! allocates each path's next revision, an unchanged file is a counted no-op
+//! ([`Ingested::unchanged`]), and `metadata.version` is never the revision (see
+//! [`ingest`]). Extraction timestamps are epoch microseconds ([`now_micros`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,32 +55,16 @@ pub enum SkipReason {
     NoMetadataPath,
     /// Parsed, but no top-level `kind:`, so its resource type is unknown.
     NoKind,
-    /// The file's `(metadata.path, metadata.version)` is already registered with
-    /// **different content** (roadmap PR 9: a `(path, version)` is immutable once
-    /// written). The store refused it and appended nothing; the recorded content still
-    /// resolves. Carries the identity and the file, **never** the content.
-    ///
-    /// ⚠ A skip, not a run-aborting error: one edited-but-not-re-versioned file must not
-    /// stop the rest of a source from being catalogued, and aborting mid-run would leave
-    /// the earlier files registered with no accounting for the later ones. Bump
-    /// `metadata.version` to register the change. (PR 16 stops using
-    /// `metadata.version` as the revision.)
-    VersionConflict {
-        /// `metadata.path` of the document.
-        path: String,
-        /// `metadata.version` (or the default 1) of the document.
-        version: u32,
-        /// The file the document came from.
-        origin: String,
-    },
     /// The file's `metadata.path` is already recorded under a **different resource
     /// type** (roadmap PR 10: a path has one resource type for its whole history, and
     /// archiving its versions does not free it). The store refused it and appended
     /// nothing. Carries the identity, the types and the file, **never** the content.
     ///
-    /// ⚠ A skip, not a run-aborting error, for the same reason as
-    /// [`Self::VersionConflict`]. Reachable within one run (two files declaring the
-    /// same `metadata.path` with different `kind:`) and across runs.
+    /// ⚠ A skip, not a run-aborting error: one conflicting file must not stop the rest
+    /// of a source from being catalogued, and aborting mid-run would leave the earlier
+    /// files registered with no accounting for the later ones. Reachable within one run
+    /// (two files declaring the same `metadata.path` with different `kind:`) and across
+    /// runs.
     TypeConflict {
         /// `metadata.path` of the document.
         path: String,
@@ -84,6 +75,31 @@ pub enum SkipReason {
         /// The file the document came from.
         origin: String,
     },
+    /// Another file **earlier in this same run** (in the source's deterministic scan
+    /// order) already claimed this `metadata.path` with the same resource type, so
+    /// this file is not registered and nothing is appended (roadmap PR 16).
+    ///
+    /// ⚠ Without it, re-ingest was not idempotent: with latest-only dedup two files A
+    /// and B at one path registered A → rev 1, B → rev 2, and every re-run then saw A
+    /// differ from the latest (B) and appended A → rev 3, B → rev 4, forever. The
+    /// first file in scan order wins; every later one is this skip, on every run.
+    /// (Same path with a **different** `kind:` is left to the store and is a
+    /// [`SkipReason::TypeConflict`].)
+    DuplicatePath {
+        /// `metadata.path` both files declare.
+        path: String,
+        /// The file that claimed the path first in this run (the one registered).
+        first: String,
+        /// The file that was skipped.
+        origin: String,
+    },
+    // ⚠ There is deliberately NO `VersionConflict` arm any more (removed by roadmap
+    // PR 16). It skipped a changed file whose `metadata.version` was unchanged, because
+    // ingest used `metadata.version` as the revision. The store now allocates the
+    // revision (`register_next_from_source`), so a changed file is a new revision and
+    // nothing can construct that skip — and an unreachable arm is the inert series the
+    // note below forbids. Its `version_conflict` metric label went with it.
+    //
     // ⚠ There is deliberately NO `UnknownKind` arm any more. Removing the allowlist
     // made it unreachable — nothing can construct it — and an unreachable skip reason
     // is an inert series that reads 0 forever and looks healthy, which is the exact
@@ -97,16 +113,6 @@ impl std::fmt::Display for SkipReason {
             Self::Unparseable(e) => write!(f, "unparseable: {e}"),
             Self::NoMetadataPath => write!(f, "no metadata.path"),
             Self::NoKind => write!(f, "no top-level kind:"),
-            Self::VersionConflict {
-                path,
-                version,
-                origin,
-            } => write!(
-                f,
-                "version conflict: {path}@{version} is already registered with different \
-                 content (file {origin}); a (path, version) is immutable — bump \
-                 metadata.version"
-            ),
             Self::TypeConflict {
                 path,
                 requested,
@@ -119,6 +125,15 @@ impl std::fmt::Display for SkipReason {
                  — use a different metadata.path",
                 recorded.join(", ")
             ),
+            Self::DuplicatePath {
+                path,
+                first,
+                origin,
+            } => write!(
+                f,
+                "duplicate path: {path} is already declared by {first} in this source; \
+                 {origin} was not registered (one file per metadata.path)"
+            ),
         }
     }
 }
@@ -128,8 +143,13 @@ impl std::fmt::Display for SkipReason {
 pub struct Ingested {
     /// Files the walker considered. **The denominator.**
     pub scanned: usize,
-    /// Documents registered as entities.
+    /// Documents registered as entities — **including** `unchanged` ones, so
+    /// `scanned == registered + skipped` still holds.
     pub registered: usize,
+    /// Of `registered`, the documents whose content equalled the path's latest
+    /// revision: a counted no-op that appended nothing (roadmap PR 16). So
+    /// `registered - unchanged` is how many new revisions this run created.
+    pub unchanged: usize,
     /// Relations recorded across all registrations.
     pub relations: usize,
     /// Attributes recorded across all registrations.
@@ -160,9 +180,11 @@ impl Ingested {
     /// A one-line summary that always prints the denominator.
     pub fn summary(&self) -> String {
         let mut out = format!(
-            "scanned={} registered={} skipped={} relations={} attributes={} kinds={:?}",
+            "scanned={} registered={} unchanged={} skipped={} relations={} attributes={} \
+             kinds={:?}",
             self.scanned,
             self.registered,
+            self.unchanged,
             self.skipped.len(),
             self.relations,
             self.attributes,
@@ -282,9 +304,35 @@ fn collect_dir(dir: &Path, out: &mut Vec<SourceDoc>) -> std::io::Result<()> {
 
 /// Register every document a source holds.
 ///
-/// `version` is taken from the document when it carries one and defaults to 1 otherwise —
-/// matching `noetl/server`, which re-versions on each `catalog load` rather than trusting
-/// the document.
+/// # The revision is the store's, never `metadata.version` (roadmap PR 16)
+///
+/// Each document goes through [`CatalogRepository::register_next_from_source`]: the
+/// store allocates the next revision of `metadata.path`, and a document whose content
+/// equals the path's **latest** revision is a counted no-op (`unchanged`). So a changed
+/// file is a new revision rather than a skip.
+///
+/// # Idempotent re-runs
+///
+/// Re-running over an unchanged source appends **nothing** to c1–c4: every document is
+/// `unchanged`, and a resource type is declared only when the store's recorded
+/// declaration is absent or differs. This needs one file per `metadata.path`: a later
+/// file (in scan order) declaring a path an earlier file of the same `kind` already
+/// claimed in this run is a [`SkipReason::DuplicatePath`] and is never registered —
+/// otherwise latest-only dedup would make the two files alternate as new revisions on
+/// every run.
+/// `metadata.version` is only a semver candidate (ADR-2, design §4.2):
+///
+/// * a **full semver** (`1.2.3`, `2.0.0-rc.1`) is not recorded as an attribute — it stays
+///   in the stored content; binding it as the revision's semver label needs `meta`, a
+///   v2 write (roadmap PR 20/21);
+/// * any **other string or number** (`"1.0"`, `2`, `v3`) is recorded, as written, as
+///   the informational `Text` attribute `labels.metadata_version` (an explicit
+///   `metadata.labels.metadata_version` label wins), never as the revision. It is
+///   per path, latest wins: a new revision without one (a full semver, or no
+///   `metadata.version` at all) **unsets** the previous revision's label;
+/// * a boolean, null, mapping or sequence is ignored.
+///
+/// `at` is the extraction timestamp in epoch **microseconds** ([`now_micros`]).
 ///
 /// Generic over the [`CatalogRepository`] (`?Sized`, so the API can pass the
 /// `dyn CatalogRepository` behind its mutex and the CLI a concrete `CatalogStore`).
@@ -299,6 +347,9 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
         scanned: docs.len(),
         ..Default::default()
     };
+    // path -> (lowercase type, origin) of the first file in this run that registered
+    // it (including an unchanged no-op). See `SkipReason::DuplicatePath`.
+    let mut claimed: BTreeMap<String, (String, String)> = BTreeMap::new();
 
     for doc in docs {
         let parsed: serde_yaml::Value = match serde_yaml::from_str(&doc.body) {
@@ -351,74 +402,79 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
                 continue;
             }
         };
-        let version = parsed
+        let origin = doc.origin.display().to_string();
+        if let Some((claimed_type, first)) = claimed.get(&path) {
+            // A different type is left to the store: it refuses it as a
+            // `TypeConflict`, appending nothing, which is idempotent and more precise.
+            if *claimed_type == type_name {
+                let first = first.clone();
+                result.skipped.push((
+                    doc.origin,
+                    SkipReason::DuplicatePath {
+                        path,
+                        first,
+                        origin,
+                    },
+                ));
+                catalog_store::metrics::record_skip("duplicate_path");
+                continue;
+            }
+        }
+        let informational: Vec<catalog_model::Attribute> = parsed
             .get("metadata")
             .and_then(|m| m.get("version"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1) as u32;
+            .and_then(informational_metadata_version)
+            .map(|v| {
+                catalog_model::Attribute::new(
+                    0,
+                    METADATA_VERSION_ATTRIBUTE,
+                    catalog_model::AttributeValue::Text(v),
+                )
+            })
+            .into_iter()
+            .collect();
 
         let entity = Entity {
             resource_type: type_name.clone(),
-            path,
-            version,
+            path: path.clone(),
+            // Ignored by `register_next_from_source`: the store allocates the revision.
+            version: 0,
             entity_id: 0,
             content: Some(doc.body.clone()),
             content_sha256: sha256_hex(doc.body.as_bytes()),
             archived_at: None,
             meta: None,
         };
-        // ⚠ Re-running ingest over unchanged files is idempotent: the store treats the
-        // same `(path, version)` + same `content_sha256` as a no-op (PR 9) and reports
-        // zero new relations/attributes, while the file still counts as `registered`
-        // (the population accounting is unchanged). A file whose content CHANGED but
-        // whose `metadata.version` did not is refused by the store (`AlreadyExists`,
-        // nothing appended); it is recorded as a `VersionConflict` skip and the run
-        // CONTINUES with the remaining files, so `scanned == registered + skipped`
-        // still holds. A file whose `metadata.path` is already recorded under another
-        // resource type (PR 10) is likewise refused with nothing appended and recorded
-        // as a `TypeConflict` skip — checked first, because the store checks the type
-        // first. Any other store error still aborts the run, naming the file.
-        let origin = doc.origin.display().to_string();
-        let (conflict_path, conflict_version) = (entity.path.clone(), entity.version);
-        let reg = match store.register_from_source(entity, &doc.body, at) {
+        // ⚠ Re-running ingest over unchanged files is idempotent: content equal to the
+        // path's latest revision appends nothing and counts as `registered` and
+        // `unchanged` (the population accounting is unchanged), and a second file at
+        // the same path was already skipped above (`DuplicatePath`). Changed content
+        // is a new revision. A file whose `metadata.path` is already recorded under another
+        // resource type (PR 10) is refused with nothing appended and recorded as a
+        // `TypeConflict` skip; the run CONTINUES, so `scanned == registered + skipped`
+        // still holds. Any other store error aborts the run, naming the file.
+        let reg = match store.register_next_from_source(entity, &doc.body, at, &informational) {
             Ok(reg) => reg,
-            Err(e) => {
-                let (reason, label) = match (catalog_model::TypeConflict::from_error(&e), e) {
-                    (Some(c), _) => (
+            Err(e) => match catalog_model::TypeConflict::from_error(&e) {
+                Some(c) => {
+                    result.skipped.push((
+                        doc.origin,
                         SkipReason::TypeConflict {
                             path: c.path,
                             requested: type_name,
                             recorded: c.recorded,
                             origin,
                         },
-                        "type_conflict",
-                    ),
-                    // ⚠ A type-conflict refusal whose message no longer parses is a
-                    // store/model contract break, not a version conflict: misreporting it
-                    // as `VersionConflict` would tell the operator to bump a version that
-                    // cannot help. Abort, naming the file.
-                    (None, catalog_model::CatalogError::AlreadyExists(msg))
-                        if msg.starts_with(catalog_model::TypeConflict::MARKER) =>
-                    {
-                        return Err(std::io::Error::other(format!(
-                            "unparseable type-conflict refusal from the store: \
-                             already exists: {msg} (file {origin})"
-                        )));
-                    }
-                    (None, catalog_model::CatalogError::AlreadyExists(_)) => (
-                        SkipReason::VersionConflict {
-                            path: conflict_path,
-                            version: conflict_version,
-                            origin,
-                        },
-                        "version_conflict",
-                    ),
-                    (None, e) => return Err(std::io::Error::other(format!("{e} (file {origin})"))),
-                };
-                result.skipped.push((doc.origin, reason));
-                catalog_store::metrics::record_skip(label);
-                continue;
-            }
+                    ));
+                    catalog_store::metrics::record_skip("type_conflict");
+                    continue;
+                }
+                // ⚠ A type-conflict refusal whose message no longer parses is a
+                // store/model contract break; abort, naming the file, rather than guess.
+                None => {
+                    return Err(std::io::Error::other(format!("{e} (file {origin})")));
+                }
+            },
         };
 
         // ⚠ Declare the resource type on first use, so the two views of one state
@@ -428,15 +484,18 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
         // successful listing of 53 of them. A catalogue that contradicts itself about
         // whether a type exists is worse than one that is merely incomplete.
         //
-        // ⚠ Only AFTER a successful registration (`register_from_source` does not read
-        // the c4 declaration). Declaring first appended c4 rows for a file the store
-        // then refused (`TypeConflict` / `VersionConflict`) — again on every re-run —
+        // ⚠ Only AFTER a successful registration (`register_next_from_source` does not
+        // read the c4 declaration). Declaring first appended c4 rows for a file the store
+        // then refused (`TypeConflict`) — again on every re-run —
         // and a refused `kind: Dashbaord` would have put `dashbaord` into the type
         // listing with no resource of that type. A refused file appends nothing.
         //
         // `executable` follows `ResourceType`'s own documented split: playbook and
-        // subscription are executable. Idempotent — declaring is an append whose fold
-        // is latest-op-wins, and re-declaring the same shape is a no-op in effect.
+        // subscription are executable.
+        //
+        // ⚠ Declared only when the store's recorded declaration is ABSENT or DIFFERS.
+        // `declare_type` always appends (two c4 rows), so declaring once per run made
+        // an unchanged re-run append to c4 on every run — not idempotent.
         if !result.by_kind.contains_key(&type_name) {
             // ⚠ The flags come from noetl's own `noetl.resource` seed where the type is
             // one of its six, and default to executable+catalogued otherwise. Guessing
@@ -447,14 +506,23 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
                 .into_iter()
                 .find(|t| t.name == type_name)
                 .unwrap_or_else(|| catalog_model::ResourceType::new(&type_name, true, true));
-            store
-                .declare_type(declared)
+            let recorded = store
+                .resource_type(&type_name)
                 .map_err(|e| std::io::Error::other(format!("{e} (file {origin})")))?;
+            if recorded.as_ref() != Some(&declared) {
+                store
+                    .declare_type(declared)
+                    .map_err(|e| std::io::Error::other(format!("{e} (file {origin})")))?;
+            }
         }
+        claimed.insert(path, (type_name.clone(), origin));
         if !catalog_model::is_known_noetl_type(&type_name) {
             result.new_types.insert(type_name.clone());
         }
         result.registered += 1;
+        if reg.deduplicated {
+            result.unchanged += 1;
+        }
         result.relations += reg.relations;
         result.attributes += reg.attributes;
         *result.by_kind.entry(type_name).or_insert(0) += 1;
@@ -462,6 +530,70 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
     // The denominator first: `scanned` is what makes `registered` interpretable.
     catalog_store::metrics::record_ingest(result.scanned, result.registered, result.skipped.len());
     Ok(result)
+}
+
+/// The attribute a non-semver `metadata.version` is recorded under (design §4.2);
+/// re-exported from `catalog_model`, whose store unsets it when a new revision no
+/// longer carries it.
+pub use catalog_model::METADATA_VERSION_ATTRIBUTE;
+
+/// The longest `metadata.version` (in bytes) recorded as
+/// [`METADATA_VERSION_ATTRIBUTE`]. A longer value is not recorded at all (it stays in
+/// the stored content): the attribute is informational, and an unbounded free-text
+/// value copied out of every document is a cost with no use.
+pub const MAX_METADATA_VERSION_BYTES: usize = 128;
+
+/// What [`ingest`] records for a document's `metadata.version`, if anything: the value
+/// as written when it is a string or number that is **not** a full semver; `None` for
+/// a full semver (a semver candidate, never an attribute), for a value longer than
+/// [`MAX_METADATA_VERSION_BYTES`] (skipped, not truncated) and for any other YAML value.
+///
+/// ⚠ "As written" is the parsed scalar: a string verbatim, a number in `serde_yaml`'s
+/// rendering (`2` → `"2"`, `1.0` → `"1.0"`). A float's original spelling beyond that
+/// (`1.10`) is not recoverable from the parsed document.
+pub fn informational_metadata_version(v: &serde_yaml::Value) -> Option<String> {
+    let text = match v {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let is_full_semver = matches!(
+        catalog_model::VersionSelector::parse(&text),
+        Ok(catalog_model::VersionSelector::Semver(_))
+    );
+    (!is_full_semver && text.len() <= MAX_METADATA_VERSION_BYTES).then_some(text)
+}
+
+/// Why the clock could not give an extraction timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("clock error: {0}")]
+pub struct ClockError(String);
+
+/// Epoch **microseconds** of `t` — the unit `Provenance::Extracted { at }` documents
+/// (roadmap PR 16; it was seconds before). Checked: a time before the epoch, or one
+/// whose microseconds overflow an `i64`, is an error rather than a clamp, a wrap or a
+/// panic.
+pub fn epoch_micros(t: std::time::SystemTime) -> Result<i64, ClockError> {
+    let d = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| ClockError(format!("system time is before the Unix epoch: {e}")))?;
+    duration_micros(d)
+}
+
+/// A duration since the epoch, in microseconds that fit an `i64`.
+pub fn duration_micros(d: std::time::Duration) -> Result<i64, ClockError> {
+    i64::try_from(d.as_micros()).map_err(|_| {
+        ClockError(format!(
+            "{} µs since the Unix epoch does not fit an i64",
+            d.as_micros()
+        ))
+    })
+}
+
+/// Now, in epoch microseconds — the extraction timestamp every producer of
+/// `Provenance::Extracted` (the API's register and ingest, the CLI's ingest) uses.
+pub fn now_micros() -> Result<i64, ClockError> {
+    epoch_micros(std::time::SystemTime::now())
 }
 
 /// A dependency-free SHA-256, so ingestion adds no crypto dependency for a content hash
@@ -530,4 +662,33 @@ pub fn sha256_hex(data: &[u8]) -> String {
         }
     }
     h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::informational_metadata_version as info;
+
+    fn y(s: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(s).expect("yaml")
+    }
+
+    #[test]
+    fn only_a_non_semver_string_or_number_is_informational() {
+        assert_eq!(info(&y("\"1.0\"")).as_deref(), Some("1.0"));
+        assert_eq!(info(&y("1.0")).as_deref(), Some("1.0"));
+        assert_eq!(info(&y("2")).as_deref(), Some("2"));
+        assert_eq!(info(&y("v3")).as_deref(), Some("v3"));
+        assert_eq!(info(&y("1.2")).as_deref(), Some("1.2"));
+        assert_eq!(info(&y("1.2.3")), None);
+        assert_eq!(info(&y("2.0.0-rc.1+build.5")), None);
+        assert_eq!(info(&y("true")), None);
+        assert_eq!(info(&y("null")), None);
+        assert_eq!(info(&y("[1]")), None);
+        assert_eq!(info(&y("{a: 1}")), None);
+        // Bounded: at the cap it is recorded, one byte over it is skipped (not cut).
+        let at_cap = "v".repeat(super::MAX_METADATA_VERSION_BYTES);
+        assert_eq!(info(&y(&at_cap)).as_deref(), Some(at_cap.as_str()));
+        let over = "v".repeat(super::MAX_METADATA_VERSION_BYTES + 1);
+        assert_eq!(info(&y(&over)), None);
+    }
 }
