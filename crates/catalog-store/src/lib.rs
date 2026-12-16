@@ -58,8 +58,10 @@ pub use datasets::{
     DATASET_C2_RELATION, DATASET_C3_ATTRIBUTE, DATASET_C4_TYPE,
 };
 pub use store::{
-    v2_writes_from_env_value, CatalogStore, DigestScan, PartCounts, RefResolution, Registered,
-    StoreConfig, Ticked, V2_WRITES_ENV,
+    is_managed_media_type, is_managed_resource_type, is_system_path, v2_writes_from_env_value,
+    CatalogStore, DigestScan, ImportConflict, LineageBatchError, ObservedLineage, PartCounts,
+    RefResolution, Registered, StoreConfig, Ticked, V2WriteError, MANAGED_MEDIA_TYPES,
+    MANAGED_RESOURCE_TYPES, MAX_LINEAGE_BATCH, V2_WRITES_ENV,
 };
 // The storage-neutral boundary, re-exported so a caller holding a `CatalogStore` can
 // name the trait and error without a second import path.

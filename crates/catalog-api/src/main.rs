@@ -22,6 +22,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             catalog_api::TOKEN_ENV
         );
     }
+    if std::env::var(catalog_api::ADMIN_TOKEN_ENV).is_err() {
+        // PR 20a: no fallback to the internal token, so say it once here.
+        println!(
+            "  ⚠ {} is unset — the admin action (POST /api/catalog/v2/lifecycle to \
+             `yanked`) will return 503.",
+            catalog_api::ADMIN_TOKEN_ENV
+        );
+    }
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())

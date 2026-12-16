@@ -140,6 +140,19 @@ digest matches (a lock holding credential-shaped text is a 404), `search` needs 
 errors are typed JSON that never echo the request. See
 [docs/wiki/Ingest-and-API.md](docs/wiki/Ingest-and-API.md#v2-read-api-roadmap-pr-19).
 
+The **v2 write API** (roadmap PR 20a) adds `POST /api/catalog/v2/{publish, import,
+lifecycle, pointers, lineage/observed}` and `PUT`/`DELETE /api/catalog/v2/tags/{*path}`
+(bundles, keys and trust are PR 20b). Every write needs the internal token, is **503**
+while `CATALOG_V2_WRITES` is off, refuses the `system` namespace, managed types and
+inline secret material, and accepts an optional `Idempotency-Key` (in memory, lost on
+restart, at most 4096 keys; a concurrent request with an in-flight key is 409, and a new
+key while all 4096 are in flight is 503 `idempotency_cache_full`). A **yank** is the one admin
+action: it needs `CATALOG_TOKEN_ADMIN`, which is unset by default (a yank is then 503)
+and never falls back to the internal token. **Deliberately, an unconfigured deployment
+refuses everything:** while `NOETL_INTERNAL_API_TOKEN` is unset, every v2 route answers
+503, an admin yank with a configured `CATALOG_TOKEN_ADMIN` included. See
+[docs/wiki/Ingest-and-API.md](docs/wiki/Ingest-and-API.md#v2-write-api-roadmap-pr-20a).
+
 A registered `(path, version)` is **immutable**. Replaying `POST /api/catalog/objects` with
 the same content is an idempotent success that returns the original `op_seq`. The same
 `(path, version)` with different content is refused with **409** `already exists:`.

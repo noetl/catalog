@@ -53,7 +53,7 @@ pub fn require_internal_token(
 
 /// ⚠ Length-independent compare, so failure time does not reveal how much of the token
 /// matched. The early length check leaks only the length, which the header already does.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
