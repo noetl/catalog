@@ -1,0 +1,5 @@
+{
+  "body": "Failed to deserialize the JSON body into the target type: missing field `resource_type` at line 1 column 23",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 422
+}

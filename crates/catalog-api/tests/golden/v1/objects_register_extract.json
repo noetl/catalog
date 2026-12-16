@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/parent\",\"op_seq\":<OP_SEQ>,\"relations\":1,\"attributes\":3}",
+  "content_type": "application/json",
+  "status": 200
+}

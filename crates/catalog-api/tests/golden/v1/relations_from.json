@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/child\",\"count\":1,\"edges\":[{\"to_path\":\"snap/cred\",\"to_type\":\"credential\",\"kind\":\"requires\"}]}",
+  "content_type": "application/json",
+  "status": 200
+}

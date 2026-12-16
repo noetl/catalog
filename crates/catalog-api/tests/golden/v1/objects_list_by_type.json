@@ -1,0 +1,5 @@
+{
+  "body": "{\"type\":\"playbook\",\"count\":2,\"paths\":[\"snap/child\",\"snap/parent\"]}",
+  "content_type": "application/json",
+  "status": 200
+}

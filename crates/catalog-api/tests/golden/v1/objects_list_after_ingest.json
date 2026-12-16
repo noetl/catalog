@@ -1,0 +1,5 @@
+{
+  "body": "{\"type\":\"*\",\"count\":6,\"paths\":[\"snap/child\",\"snap/cred\",\"snap/cred_ingested\",\"snap/dash\",\"snap/ingested\",\"snap/parent\"]}",
+  "content_type": "application/json",
+  "status": 200
+}

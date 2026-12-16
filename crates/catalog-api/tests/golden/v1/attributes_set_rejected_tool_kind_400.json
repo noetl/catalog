@@ -1,0 +1,5 @@
+{
+  "body": "invalid identifier: attribute \"uses_tool.agent\": \"agent\" is not one of noetl's 25 tool kinds — registering a playbook with it is rejected by validate_tool_kinds (noetl/ai-meta#256), so recording it as a used tool would assert something that cannot run",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 400
+}

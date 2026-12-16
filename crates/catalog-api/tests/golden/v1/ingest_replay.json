@@ -1,0 +1,5 @@
+{
+  "body": "{\"source\":\"dir:<SOURCE_DIR>\",\"scanned\":8,\"registered\":3,\"relations\":0,\"attributes\":0,\"skipped\":[{\"origin\":\"<SOURCE_DIR>/objs/d_broken.yaml\",\"reason\":\"unparseable: mapping values are not allowed in this context at line 2 column 6\"},{\"origin\":\"<SOURCE_DIR>/objs/e_no_kind.yaml\",\"reason\":\"no top-level kind:\"},{\"origin\":\"<SOURCE_DIR>/objs/f_no_path.yaml\",\"reason\":\"no metadata.path\"},{\"origin\":\"<SOURCE_DIR>/objs/g_version_conflict.yaml\",\"reason\":\"version conflict: snap/child@1 is already registered with different content (file <SOURCE_DIR>/objs/g_version_conflict.yaml); a (path, version) is immutable — bump metadata.version\"},{\"origin\":\"<SOURCE_DIR>/objs/h_type_conflict.yaml\",\"reason\":\"type conflict: snap/parent is recorded as resource type playbook and cannot be registered as credential (file <SOURCE_DIR>/objs/h_type_conflict.yaml); a path has one resource type — use a different metadata.path\"}],\"by_kind\":{\"credential\":1,\"dashboard\":1,\"playbook\":1},\"new_types\":[\"dashboard\"],\"accounts_for_every_file\":true}",
+  "content_type": "application/json",
+  "status": 200
+}

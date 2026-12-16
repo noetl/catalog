@@ -1,0 +1,5 @@
+{
+  "body": "catalog write API requires an Authorization: Bearer header",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 403
+}

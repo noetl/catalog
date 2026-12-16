@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/child\",\"count\":3,\"callers\":[{\"from_path\":\"snap/cred\",\"kind\":\"annotates\"},{\"from_path\":\"snap/ingested\",\"kind\":\"invokes\"},{\"from_path\":\"snap/parent\",\"kind\":\"invokes\"}]}",
+  "content_type": "application/json",
+  "status": 200
+}

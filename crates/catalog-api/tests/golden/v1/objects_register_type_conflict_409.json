@@ -1,0 +1,5 @@
+{
+  "body": "already exists: resource type conflict: path \"snap/child\" is recorded as resource type(s) [\"playbook\"]; refusing to register it as \"credential\" — a path has exactly one resource type for its whole history, and archiving its versions does not free it",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 409
+}

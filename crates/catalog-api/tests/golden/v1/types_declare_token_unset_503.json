@@ -1,0 +1,5 @@
+{
+  "body": "catalog write API not configured: NOETL_INTERNAL_API_TOKEN is unset on the server",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 503
+}

@@ -1,0 +1,5 @@
+{
+  "body": "already exists: \"snap/child\" version 1 is already registered with different content (content_sha256 differs); a (path, version) is immutable once written — register a new version instead",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 409
+}

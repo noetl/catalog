@@ -1,0 +1,5 @@
+{
+  "body": "source \"nonsense\" must be `dir:<path>` or `git:<repo>@<ref>`",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 400
+}

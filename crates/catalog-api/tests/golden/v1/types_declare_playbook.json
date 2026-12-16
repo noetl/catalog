@@ -1,0 +1,5 @@
+{
+  "body": "{\"name\":\"playbook\",\"op_seq\":<OP_SEQ>,\"known_noetl_type\":true}",
+  "content_type": "application/json",
+  "status": 200
+}

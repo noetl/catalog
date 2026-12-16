@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/child\",\"latest\":{\"resource_type\":\"playbook\",\"path\":\"snap/child\",\"version\":2,\"entity_id\":0,\"content\":\"child: two\\n\",\"content_sha256\":\"fc2106b842da4a36c43b7a1148c829056c1450308fdec72567aa63eee7d346ad\"},\"versions\":[{\"resource_type\":\"playbook\",\"path\":\"snap/child\",\"version\":2,\"entity_id\":0,\"content\":\"child: two\\n\",\"content_sha256\":\"fc2106b842da4a36c43b7a1148c829056c1450308fdec72567aa63eee7d346ad\"}]}",
+  "content_type": "application/json",
+  "status": 200
+}
