@@ -152,6 +152,19 @@ under another type is refused with **409** `already exists: resource type confli
 even after every version was archived; bulk ingest reports such a file as a
 `type conflict` skip.
 
+**Signed bundles (roadmap PR 18, CLI only).** `catalog ingest --source
+bundle:<file.noetl> --namespace <ns>` ingests one noetl/cli `.noetl` bundle. The archive
+must be exactly the canonical ustar the CLI writes. A present signature must verify
+(ML-DSA-87, context `noetl-bundle/v1`, over the exact manifest bytes). The namespace's
+trust policy comes from the JSON file named by **`CATALOG_TRUST_CONFIG`**, and an unset,
+missing or invalid config refuses every bundle. The bundle's playbooks must declare
+their own `metadata.path` in `<ns>`. Only after every check passes are the playbooks and
+then a `bundle` entity at `<ns>/bundles/<name>` registered, as v1 rows only. A refused
+bundle writes nothing and exits non-zero. The manifest's lock is computed and reported,
+not persisted. `POST /api/catalog/ingest` does not accept `bundle:`. Details, including
+the trust config grammar:
+[docs/wiki/Ingest-and-API.md](docs/wiki/Ingest-and-API.md#bundle-ingest---source-bundlefilenoetl-roadmap-pr-18).
+
 ⚠ **Every read returns the full set with its count, never a page.** A paginated default
 is how a partial answer passes for a complete one. The folds behind these endpoints
 returned `1 of 49`, `0 of 48`, `1 of 53` and `1 of 40` before they were keyed correctly —
@@ -166,9 +179,9 @@ share the model's types, or to embed a store. Pick the narrowest one:
 | crate | what it is | depends on EHDB? |
 | :-- | :-- | :-- |
 | `catalog-model` | the types: `Entity`, `ResourceType`, `Attribute`, `Relation`, noetl's known types (six discovered + ten v2) | **no** |
-| `catalog-extract` | reads a playbook source for the references and facts it declares | **no** |
+| `catalog-extract` | reads a playbook source for the references and facts it declares; parses a `.noetl` manifest | **no** |
 | `catalog-store` | `CatalogStore`: the four EHDB datasets, folds and reverse indexes | yes |
-| `catalog-ingest` | walks a directory or git ref and registers what it finds | yes (via store) |
+| `catalog-ingest` | walks a directory or git ref and registers what it finds; verifies and ingests signed `.noetl` bundles (`ml-dsa`) | yes (via store) |
 | `catalog-api` | the `/api/catalog/*` router and `catalog-server` binary | yes (via store) |
 
 Nothing is published to crates.io; depend on the repo by git, pinned to a tag or rev:
@@ -260,7 +273,7 @@ value union its stored procedures reveal.
 crates/catalog-model/    the object/attribute/relation model, and noetl's known types (six discovered + ten v2)
 crates/catalog-store/    the four EHDB datasets, the folds, the three reverse indexes
 crates/catalog-extract/  reads a document for the references and facts it declares
-crates/catalog-ingest/   walks a source (a dir, or a git ref) and registers what it finds
+crates/catalog-ingest/   walks a source (a dir, a git ref, or a signed .noetl bundle) and registers what it finds
 crates/catalog-api/      /api/catalog/* — the only interface
 design/catalog-model.md  the design spec
 ```

@@ -464,3 +464,150 @@ fn concurrent_callers_behind_the_single_writer_get_distinct_revisions() {
     got.sort();
     assert_eq!(got, (1..=8).collect::<Vec<u32>>());
 }
+
+// --- PR 18: the read-only plan, the dedup condition, bundle provenance labels ----
+
+fn text_attr(name: &str, value: &str) -> Attribute {
+    Attribute::new(0, name, AttributeValue::Text(value.into()))
+}
+
+/// `plan_next_from_source` predicts exactly what `register_next_from_source` does
+/// (append, dedup, refusal) and appends nothing itself.
+#[test]
+fn the_plan_matches_the_registration_and_appends_nothing() {
+    use catalog_store::NextRevisionPlan;
+    let (mut s, _d) = store();
+    let mut p = Probes { n: 0 };
+    let path = "n/plan";
+
+    let before = p.all(&mut s);
+    let plan = s
+        .plan_next_from_source(&entity("playbook", path, COMPOSITION), None)
+        .expect("plan");
+    p.assert_nothing_between(&mut s, before, "plan of a fresh path");
+    assert_eq!(plan, NextRevisionPlan::Append { revision: 1 });
+    let r1 = next(&mut s, path, COMPOSITION);
+    assert_eq!(r1.revision, plan.revision());
+
+    let plan = s
+        .plan_next_from_source(&entity("playbook", path, COMPOSITION), None)
+        .expect("plan");
+    assert_eq!(
+        plan,
+        NextRevisionPlan::Deduplicated {
+            revision: 1,
+            op_seq: r1.op_seq
+        }
+    );
+
+    // A type conflict: refused by the plan exactly as by the registration.
+    let before = p.all(&mut s);
+    let e = s
+        .plan_next_from_source(&entity("credential", path, "x"), None)
+        .expect_err("type conflict");
+    assert!(catalog_model::TypeConflict::from_error(&e).is_some(), "{e}");
+    p.assert_nothing_between(&mut s, before, "refused plan");
+}
+
+/// Revision exhaustion: a path whose highest revision is `u32::MAX` is refused by
+/// the plan (and the registration) for changed content, and nothing is appended;
+/// unchanged content still deduplicates.
+#[test]
+fn revision_exhaustion_is_refused_by_the_plan_and_appends_nothing() {
+    let (mut s, _d) = store();
+    let mut p = Probes { n: 0 };
+    let path = "n/max";
+    let mut at_max = entity("playbook", path, "at max");
+    at_max.version = u32::MAX;
+    s.register(at_max).expect("seed u32::MAX");
+
+    let before = p.all(&mut s);
+    let e = s
+        .plan_next_from_source(&entity("playbook", path, "changed"), None)
+        .expect_err("exhausted");
+    assert!(matches!(e, CatalogError::InvalidState(_)), "{e}");
+    let e = s
+        .register_next_from_source(entity("playbook", path, "changed"), "changed", 1, &[])
+        .expect_err("exhausted");
+    assert!(matches!(e, CatalogError::InvalidState(_)), "{e}");
+    p.assert_nothing_between(&mut s, before, "exhaustion");
+
+    let same = s
+        .plan_next_from_source(&entity("playbook", path, "at max"), None)
+        .expect("same content plans a dedup");
+    assert_eq!(same.revision(), u32::MAX);
+}
+
+/// `register_next_from_source_with(.., Some(attr))`: same content deduplicates only
+/// while the path's current `attr.name` equals `attr.value`; otherwise a new
+/// revision (same content) is appended.
+#[test]
+fn a_dedup_condition_on_an_attribute_allocates_a_new_revision_when_it_differs() {
+    let (mut s, _d) = store();
+    let path = "n/cond";
+    let digest = |v: &str| text_attr("ingest.bundle.manifest_digest", v);
+    let reg = |s: &mut CatalogStore, d: &Attribute| {
+        s.register_next_from_source_with(
+            entity("bundle", path, "facade"),
+            "facade",
+            1,
+            std::slice::from_ref(d),
+            Some(d),
+        )
+        .expect("register")
+    };
+    let a = digest("sha256:aa");
+    let b = digest("sha256:bb");
+    let r1 = reg(&mut s, &a);
+    assert_eq!((r1.revision, r1.deduplicated), (1, false));
+    let again = reg(&mut s, &a);
+    assert_eq!((again.revision, again.deduplicated), (1, true));
+    let r2 = reg(&mut s, &b);
+    assert_eq!((r2.revision, r2.deduplicated), (2, false));
+    assert_eq!(
+        s.attributes(path).expect("attrs")["ingest.bundle.manifest_digest"].value,
+        b.value
+    );
+    // `None` is exactly the plain registration: content alone decides.
+    let plain = s
+        .register_next_from_source(entity("bundle", path, "facade"), "facade", 1, &[])
+        .expect("plain");
+    assert_eq!((plain.revision, plain.deduplicated), (2, true));
+}
+
+/// The PR 16 stale-label unset covers the `ingest.bundle.*` prefix: a new revision
+/// without them unsets them (v1 `Unset` rows); a deduplicated call unsets nothing;
+/// other attributes are untouched.
+#[test]
+fn a_new_revision_without_bundle_provenance_unsets_it() {
+    let (mut s, _d) = store();
+    let path = "n/prov";
+    let prov = [
+        text_attr("ingest.bundle.publisher", "np-x"),
+        text_attr("ingest.bundle.source", "bundle:aa"),
+        text_attr("labels.team", "core"),
+    ];
+    s.register_next_from_source(entity("playbook", path, "v1"), "v1", 1, &prov)
+        .expect("v1");
+    // Deduplicated: nothing unset.
+    let d = s
+        .register_next_from_source(entity("playbook", path, "v1"), "v1", 1, &[])
+        .expect("dedup");
+    assert!(d.deduplicated);
+    assert!(s
+        .attributes(path)
+        .expect("attrs")
+        .contains_key("ingest.bundle.publisher"));
+
+    s.register_next_from_source(entity("playbook", path, "v2"), "v2", 1, &[])
+        .expect("v2");
+    let attrs = s.attributes(path).expect("attrs");
+    assert!(
+        attrs.keys().all(|n| !n.starts_with("ingest.bundle.")),
+        "{attrs:?}"
+    );
+    assert!(
+        attrs.contains_key("labels.team"),
+        "not an ingest label: kept"
+    );
+}

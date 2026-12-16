@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! catalog ingest --store <dir> --source <dir|git:REPO@REF> [--subpath P] [--tick]
+//! catalog ingest --store <dir> --source bundle:<file.noetl> --namespace <ns> [--tick]
 //! catalog tick   --store <dir> [--every SECS] [--max-ticks N]
 //! catalog stats  --store <dir>
 //! catalog list   --store <dir> [--type playbook]
@@ -25,6 +26,7 @@ catalog — NoETL internal-resource catalog, stored in EHDB
 
 USAGE:
   catalog ingest --store <dir> --source <dir|git:REPO@REF> [--subpath P] [--tick]
+  catalog ingest --store <dir> --source bundle:<file.noetl> --namespace <ns> [--tick]
   catalog tick   --store <dir> [--every SECS] [--max-ticks N]
   catalog stats  --store <dir>
   catalog list   --store <dir> [--type NAME]
@@ -38,6 +40,10 @@ NOTES:
   checkout is the most reliable way to produce a confident zero.
   ingest: the store allocates each path's revision; metadata.version is never it.
   A changed file is the next revision, an unchanged one is counted as unchanged.
+  bundle: a noetl/cli .noetl bundle, verified (canonical ustar, ML-DSA-87
+  signature) against the trust config in CATALOG_TRUST_CONFIG; unset, missing or
+  invalid refuses every bundle. Its playbooks must declare metadata.path in
+  --namespace. A refused bundle writes nothing and exits non-zero.
 ";
 
 fn main() -> ExitCode {
@@ -93,10 +99,87 @@ fn parse_source(spec: &str) -> Source {
     Source::Dir(PathBuf::from(spec))
 }
 
+/// `ingest --source bundle:<file> --namespace <ns>` (roadmap PR 18).
+///
+/// The trust config is read **once**, then the bundle is fully verified before the
+/// store is opened, so a bundle refused by verification writes nothing (not even a
+/// new store directory). The store pre-flight (type conflict, revision exhaustion)
+/// runs after the store opens and before the first append, so its refusals append
+/// nothing either. Every refusal is an `Err`, so the process exits non-zero.
+fn ingest_bundle_file(args: &[String], file: &str) -> Result<(), String> {
+    use catalog_ingest::bundle;
+
+    let namespace =
+        flag(args, "--namespace").ok_or("--source bundle:<file> requires --namespace <ns>")?;
+    if has(args, "--subpath") {
+        return Err("--subpath does not apply to --source bundle:<file>".into());
+    }
+    if file.is_empty() {
+        return Err("--source bundle:<file> names no file".into());
+    }
+    println!("source: bundle:{file}");
+    println!("namespace: {namespace}");
+    let trust = bundle::TrustConfig::from_env();
+    match (trust.unavailable_reason(), trust.counts()) {
+        (Some(reason), _) => {
+            println!("trust: unavailable ({reason}) — every bundle is refused (fail closed)")
+        }
+        (None, Some((keys, policies))) => {
+            println!("trust: {keys} publisher key(s), {policies} namespace policy(ies)")
+        }
+        (None, None) => {}
+    }
+    let at = catalog_ingest::now_micros().map_err(|e| format!("ingest: {e}"))?;
+    let bytes =
+        bundle::read_bundle_file(std::path::Path::new(file)).map_err(|e| format!("ingest: {e}"))?;
+    let verified =
+        bundle::verify_bundle(&bytes, namespace, &trust).map_err(|e| format!("ingest: {e}"))?;
+    let mut store = open_store(args)?;
+    let report =
+        bundle::register_verified(&mut store, &verified, at).map_err(|e| format!("ingest: {e}"))?;
+
+    // ⚠ The denominator first, always.
+    println!("{}", report.summary());
+    println!(
+        "lock (in memory, not persisted): entry {} — {} pinned member(s)",
+        report.lock.entry,
+        report.lock.entries.len()
+    );
+    for (e, m) in report.lock.entries.iter().zip(&report.members) {
+        println!(
+            "  {}@{} {} ({}) {}",
+            e.path,
+            e.revision,
+            e.digest,
+            e.member,
+            if m.provenance_recorded {
+                "provenance recorded"
+            } else {
+                "deduplicated: provenance not recorded (earlier registration's kept)"
+            }
+        );
+    }
+    if has(args, "--tick") {
+        let t = store.tick().map_err(|e| format!("tick: {e}"))?;
+        println!(
+            "tick: sealed={} merged={} reclaimed={}",
+            t.sealed, t.merged, t.reclaimed
+        );
+    }
+    println!("parts: {:?}", store.part_counts());
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args[0].as_str() {
         "ingest" => {
             let spec = flag(args, "--source").ok_or("--source is required")?;
+            if let Some(file) = spec.strip_prefix("bundle:") {
+                return ingest_bundle_file(args, file);
+            }
+            if has(args, "--namespace") {
+                return Err("--namespace applies to --source bundle:<file> only".into());
+            }
             let subpath = flag(args, "--subpath").unwrap_or("");
             let source = parse_source(spec);
             let mut store = open_store(args)?;

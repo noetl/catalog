@@ -55,6 +55,14 @@ sha2 = "0.10"
 hex = "0.4"
 proptest = "1"
 
+# Bundle signature verification (roadmap PR 18), linked by catalog-ingest ONLY — never
+# by catalog-model or catalog-extract (design/unified-catalog.md §5). The exact pin and
+# feature set noetl/cli verifies bundles with (`noetl-cli` Cargo.toml: `=0.1.2`,
+# `default-features = false, features = ["alloc"]`), so the catalog and the producer
+# run one ML-DSA-87 implementation. ⚠ RustCrypto `ml-dsa` is pre-1.0 and has not been
+# independently audited (owner sign-off item, §7 row 18).
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
+
 # The fleet's metrics crate, at the version noetl/server pins, so a scrape from this
 # crate and from the server render identically.
 #

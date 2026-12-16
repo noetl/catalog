@@ -305,6 +305,41 @@ enum PublishPlan {
     Append { revision: u32 },
 }
 
+/// What [`CatalogStore::register_next_from_source_with`] would do for one entity,
+/// decided read-only by [`CatalogStore::plan_next_from_source`] before any append.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextRevisionPlan {
+    /// The path's latest revision holds the same content (and the dedup condition, if
+    /// any, holds): nothing would be appended; this revision and the original forward
+    /// op's sequence would be returned.
+    Deduplicated { revision: u32, op_seq: u64 },
+    /// A new revision would be appended at `revision`.
+    Append { revision: u32 },
+}
+
+impl NextRevisionPlan {
+    /// The revision the registration would return.
+    pub fn revision(&self) -> u32 {
+        match *self {
+            Self::Deduplicated { revision, .. } | Self::Append { revision } => revision,
+        }
+    }
+}
+
+/// The prefix of bundle ingest's informational provenance attributes
+/// (`ingest.bundle.source`, `.manifest_digest`, `.publisher`, `.path`, `.semver`;
+/// PR 18). Like [`METADATA_VERSION_ATTRIBUTE`], an **ingest label** describing one
+/// revision: cleared by [`CatalogStore::register_next_from_source`] when a new
+/// revision does not carry it.
+pub const BUNDLE_PROVENANCE_PREFIX: &str = "ingest.bundle.";
+
+/// An informational attribute that describes the revision ingest registered, and
+/// so must not outlive it: [`METADATA_VERSION_ATTRIBUTE`] (PR 16) and every name
+/// under [`BUNDLE_PROVENANCE_PREFIX`] (PR 18).
+pub fn is_ingest_label(name: &str) -> bool {
+    name == METADATA_VERSION_ATTRIBUTE || name.starts_with(BUNDLE_PROVENANCE_PREFIX)
+}
+
 /// The refusal when no revision above `max` can be allocated.
 fn revision_space_exhausted(path: &str, max: u32) -> CatalogError {
     CatalogError::InvalidState(format!(
@@ -2133,11 +2168,17 @@ impl CatalogStore {
     ///    row, type-index row, extracted relations (pinned to the new revision) and
     ///    attributes, then the `informational` ones (an extracted attribute of the
     ///    same name wins);
-    /// 6. a **stale label is cleared**: attributes are per path, latest wins, and a
-    ///    registration never unsets on its own — so when the new revision's
-    ///    attributes carry no [`METADATA_VERSION_ATTRIBUTE`] but the path currently
-    ///    has one, it is unset (the existing v1 `Unset` row plus reverse tombstone;
-    ///    v1 reads then see no value). Not counted in `attributes`.
+    /// 6. **stale labels are cleared**: attributes are per path, latest wins, and a
+    ///    registration never unsets on its own — so every [`is_ingest_label`]
+    ///    attribute ([`METADATA_VERSION_ATTRIBUTE`] and the bundle provenance names
+    ///    under [`BUNDLE_PROVENANCE_PREFIX`], PR 18) that the path currently has but
+    ///    the new revision's attributes do not carry is unset (the existing v1
+    ///    `Unset` row plus reverse tombstone; v1 reads then see no value). So a
+    ///    `dir:`/`git:` revision never inherits a bundle's publisher. Not counted in
+    ///    `attributes`.
+    ///
+    /// Steps 1–4 are exactly [`Self::plan_next_from_source`] (this method calls it),
+    /// so a caller that plans every target first refuses on the same rules.
     ///
     /// A store whose earlier ingests used `metadata.version` as the revision keeps
     /// those revisions; the next changed file continues at `max + 1`.
@@ -2148,6 +2189,83 @@ impl CatalogStore {
         extracted_at: i64,
         informational: &[Attribute],
     ) -> Result<RegisteredRevision> {
+        self.register_next_from_source_with(entity, source, extracted_at, informational, None)
+    }
+
+    /// [`Self::register_next_from_source`] with one extra **dedup condition**: when
+    /// `dedup_requires` is `Some(a)`, a same-content latest revision is deduplicated
+    /// only if the path's current attribute `a.name` (language-neutral) equals
+    /// `a.value`; otherwise a new revision is allocated even though the content is
+    /// unchanged. `None` is exactly `register_next_from_source`.
+    ///
+    /// Bundle ingest (PR 18) passes the manifest digest, so a changed manifest whose
+    /// bundle facade content is identical (only `version`, `built_with` or unknown
+    /// fields changed) records a new bundle revision carrying the new provenance,
+    /// rather than deduplicating onto a revision whose recorded manifest digest and
+    /// semver are another manifest's. Inherent only: not part of
+    /// [`CatalogRepository`]. Writes the same v1 rows.
+    pub fn register_next_from_source_with(
+        &mut self,
+        entity: Entity,
+        source: &str,
+        extracted_at: i64,
+        informational: &[Attribute],
+        dedup_requires: Option<&Attribute>,
+    ) -> Result<RegisteredRevision> {
+        let revision = match self.plan_next_from_source(&entity, dedup_requires)? {
+            NextRevisionPlan::Deduplicated { revision, op_seq } => {
+                return Ok(RegisteredRevision {
+                    revision,
+                    op_seq,
+                    deduplicated: true,
+                    relations: 0,
+                    attributes: 0,
+                });
+            }
+            NextRevisionPlan::Append { revision } => revision,
+        };
+        // Read before the append: the labels the path carries *now*.
+        let had: Vec<String> = self
+            .attributes(&entity.path)?
+            .into_keys()
+            .filter(|n| is_ingest_label(n))
+            .collect();
+        let path = entity.path.clone();
+        let mut entity = entity;
+        entity.version = revision;
+        let (r, names) =
+            self.append_with_extraction_named(entity, source, extracted_at, informational)?;
+        for name in had.iter().filter(|n| !names.contains(*n)) {
+            self.unset_attribute(&path, name)?;
+        }
+        Ok(RegisteredRevision {
+            revision,
+            op_seq: r.op_seq,
+            deduplicated: false,
+            relations: r.relations,
+            attributes: r.attributes,
+        })
+    }
+
+    /// **What [`Self::register_next_from_source_with`] would do — read-only, nothing
+    /// appended.** Every refusal that method can make before its first append, in its
+    /// order and by the same code (it calls this): the synthetic-key guard, the
+    /// unconditional `Entity.meta` refusal, the one-type-per-path rule over the full
+    /// recorded history (archived and restored revisions included; a
+    /// [`catalog_model::TypeConflict`]), the latest-revision dedup (with
+    /// `dedup_requires`), and revision allocation including exhaustion (a path at
+    /// `u32::MAX`). Only a storage failure during the appends themselves is left.
+    ///
+    /// For a writer that registers several paths in one operation (bundle ingest,
+    /// PR 18): plan every target first, and refuse the whole operation before the
+    /// first append. Under the single writer (`&mut self` between the plan and the
+    /// writes) the plan stays valid as long as the planned paths are distinct and
+    /// nothing else writes them in between.
+    pub fn plan_next_from_source(
+        &self,
+        entity: &Entity,
+        dedup_requires: Option<&Attribute>,
+    ) -> Result<NextRevisionPlan> {
         assert_forward_path_is_not_a_synthetic_key(&entity.path)
             .map_err(CatalogError::InvalidIdentifier)?;
         // ⚠ Unconditional, NOT the gated `check_registration_meta`: with the gate on
@@ -2164,17 +2282,23 @@ impl CatalogStore {
             .entities
             .read_index_after(&entity.path, 0)
             .map_err(from_ehdb)?;
-        Self::check_single_type(&entity, &ops)?;
+        Self::check_single_type(entity, &ops)?;
         let recorded = Self::recorded_by_version(&ops);
         if let Some((&revision, (op_seq, latest))) = recorded.iter().next_back() {
             if latest.content_sha256 == entity.content_sha256 {
-                return Ok(RegisteredRevision {
-                    revision,
-                    op_seq: *op_seq,
-                    deduplicated: true,
-                    relations: 0,
-                    attributes: 0,
-                });
+                let condition_holds = match dedup_requires {
+                    None => true,
+                    Some(want) => self
+                        .attributes(&entity.path)?
+                        .get(&want.name)
+                        .is_some_and(|a| a.value == want.value),
+                };
+                if condition_holds {
+                    return Ok(NextRevisionPlan::Deduplicated {
+                        revision,
+                        op_seq: *op_seq,
+                    });
+                }
             }
         }
         let max = recorded.keys().next_back().copied().unwrap_or(0);
@@ -2184,25 +2308,7 @@ impl CatalogStore {
             .map(|o| o.version)
             .collect();
         let revision = next_free_revision(&entity.path, max, |v| taken.contains(&v))?;
-        // Read before the append: the label the path carries *now*.
-        let had_label = self
-            .attributes(&entity.path)?
-            .contains_key(METADATA_VERSION_ATTRIBUTE);
-        let path = entity.path.clone();
-        let mut entity = entity;
-        entity.version = revision;
-        let (r, names) =
-            self.append_with_extraction_named(entity, source, extracted_at, informational)?;
-        if had_label && !names.contains(METADATA_VERSION_ATTRIBUTE) {
-            self.unset_attribute(&path, METADATA_VERSION_ATTRIBUTE)?;
-        }
-        Ok(RegisteredRevision {
-            revision,
-            op_seq: r.op_seq,
-            deduplicated: false,
-            relations: r.relations,
-            attributes: r.attributes,
-        })
+        Ok(NextRevisionPlan::Append { revision })
     }
 
     /// The append half of [`Self::register_from_source`] and

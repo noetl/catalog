@@ -15,8 +15,15 @@ path = "src/main.rs"
 catalog-extract = { workspace = true }
 catalog-model = { workspace = true }
 catalog-store = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
+# Bundle ingest (roadmap PR 18): ML-DSA-87 signature verification, at the CLI's exact
+# pin, and strict base64 for the signature envelope and the trust config's keys.
+# base64 0.22.1 is already in the lock (via ehdb-l0); this only makes it direct.
+ml-dsa = { workspace = true }
+base64 = "=0.22.1"
 
 [dev-dependencies]
 tempfile = "3"

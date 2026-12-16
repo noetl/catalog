@@ -1,0 +1,14 @@
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: demo_entry
+  path: demo/entry
+  version: "1.0.0"
+workflow:
+  - step: start
+    next:
+      - step: work
+  - step: work
+    tool:
+      kind: playbook
+      path: child.yaml

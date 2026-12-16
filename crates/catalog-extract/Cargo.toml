@@ -11,6 +11,11 @@ rust-version.workspace = true
 catalog-model = { workspace = true }
 serde_yaml = { workspace = true }
 serde_json = { workspace = true }
+# The `.noetl` manifest DTO (roadmap PR 18) derives its serde forms, and the bundle
+# facade's `noetl_min` is a `semver::Version`. Both are already in the graph through
+# catalog-model; no new crate.
+serde = { workspace = true }
+semver = { workspace = true }
 
 [dev-dependencies]
 serde_yaml = { workspace = true }
