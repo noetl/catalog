@@ -1,5 +1,6 @@
 //! **The v2 read API** (`/api/catalog/v2/*`; design/unified-catalog.md §4.3, §6; roadmap
-//! PR 19). Reads only: no route here writes, appends or calls `tick`.
+//! PR 19). Reads only: no route here writes, appends or calls `tick`. The v2
+//! **writes** (PR 20a) are [`crate::v2_write`], merged into the same app router.
 //!
 //! | Method | Path | Answer |
 //! |---|---|---|
@@ -132,7 +133,8 @@
 //! has no complete enumeration of every path (a path published under an undeclared
 //! type is in no listing `q` could start from), so it could not promise `complete`.
 //!
-//! **Not here:** `rdeps`, `audit`, `as_of`, multi-hop lineage, any write.
+//! **Not here:** `rdeps`, `audit`, `as_of`, multi-hop lineage, and every write (those
+//! are [`crate::v2_write`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::MutexGuard;
@@ -184,8 +186,9 @@ pub const SERVABLE_BLOB_TYPES: [&str; 3] = ["playbook", "lock", "bundle"];
 /// token, so `private`; addressed by its digest, so `immutable`.
 pub const IMMUTABLE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 
-/// Every v2 route as `(method, path)`. **This list is the v2 surface**, and it has no
-/// write: the two POSTs are reads whose input does not fit a query string.
+/// Every v2 **read** route as `(method, path)`. **This list is the v2 read surface**,
+/// and it has no write: the two POSTs are reads whose input does not fit a query
+/// string. The v2 writes (PR 20a) are [`crate::v2_write::ROUTES`].
 pub const ROUTES: [(&str, &str); 9] = [
     ("POST", "/api/catalog/v2/resolve"),
     ("POST", "/api/catalog/v2/resolve/batch"),
@@ -489,7 +492,7 @@ impl IntoResponse for V2Error {
 }
 
 impl V2Error {
-    fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
         V2Error {
             status,
             code,
@@ -508,7 +511,7 @@ impl V2Error {
 
     /// The uniform 404: the same body whether nothing exists or something exists that
     /// this route does not serve.
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -516,7 +519,7 @@ impl V2Error {
         )
     }
 
-    fn internal() -> Self {
+    pub(crate) fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -557,7 +560,7 @@ fn invalid_revision() -> V2Error {
 
 /// A JSON body this route cannot read: over [`MAX_BODY_BYTES`] is 413; anything else
 /// (not JSON, wrong content type, an unknown field such as `as_of`) is 400.
-fn body_rejected(rejection: JsonRejection) -> V2Error {
+pub(crate) fn body_rejected(rejection: JsonRejection) -> V2Error {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         V2Error::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -625,7 +628,7 @@ fn select_failure(e: SelectError) -> V2Error {
 /// The token check. Enforced for every v2 request by [`guard`] before extraction, and
 /// repeated first in every handler as a cheap defensive check (should the layer ever be
 /// dropped from [`routes`]). Its v1 message is replaced by fixed v2 text.
-fn authorize(state: &ApiState, headers: &HeaderMap) -> V2Result<()> {
+pub(crate) fn authorize(state: &ApiState, headers: &HeaderMap) -> V2Result<()> {
     require_internal_token(state, headers).map_err(|(status, _)| {
         if status == StatusCode::SERVICE_UNAVAILABLE {
             V2Error::new(

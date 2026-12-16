@@ -156,6 +156,22 @@ fn at_uri_event(path: &str, op: &AttributeOp) -> Option<(String, u32)> {
 /// execution id, so two executions, or two source revisions, are distinct edges.
 type LineageId = (u32, String, u32, &'static str, i64);
 
+/// One observed lineage edge that passed every check of
+/// [`CatalogStore::record_observed_lineage`] (steps 2–4), ready to append (PR 20a:
+/// the split that lets a batch check every item before appending any).
+#[derive(Debug)]
+pub(super) struct CheckedLineage {
+    /// Trimmed, validated.
+    actor: String,
+    execution_id: i64,
+    /// `(path, revision, lowercase resource type)` of the playbook revision.
+    from: (String, u32, String),
+    /// `(path, revision, lowercase resource type)` of the pointer revision.
+    to: (String, u32, String),
+    kind: RelationKind,
+    kind_text: &'static str,
+}
+
 fn lineage_kind(kind: &RelationKind) -> Option<&'static str> {
     match kind {
         RelationKind::Produces => Some(PRODUCES),
@@ -409,13 +425,10 @@ impl CatalogStore {
                  (dataset, artifact or model)"
             )));
         };
+        // The `system` refusal first and ASCII case-insensitively (`System/…` too),
+        // exactly as every other write (`v2_api::refuse_system_path`).
+        super::v2_api::refuse_system_path(path, WHAT_POINTER)?;
         let p = check_path(path, WHAT_POINTER)?;
-        if p.is_system() {
-            return Err(bad(format!(
-                "{WHAT_POINTER}: {path:?} is in the reserved `system` namespace, which is \
-                 written only by internal seeding (design/unified-catalog.md §2.2)"
-            )));
-        }
         match p.rest().split_once('/') {
             Some((second, rest)) if second == segment && !rest.is_empty() => {}
             _ => {
@@ -771,12 +784,34 @@ impl CatalogStore {
         actor: &str,
     ) -> Result<LineageRecorded> {
         // 1. The gate, before anything else (and before any read).
+        self.check_lineage_gate()?;
+        let checked = self.check_observed_lineage(execution_id, from, to, kind, actor)?;
+        self.append_observed_lineage(checked)
+    }
+
+    /// Step 1 of [`Self::record_observed_lineage`]: the v2 gate.
+    pub(super) fn check_lineage_gate(&self) -> Result<()> {
         if !self.v2_writes {
             return Err(v2_write_refused(
                 "a lineage record (a `produces`/`consumes` edge with \
                  `Provenance::Observed` and an envelope `actor`)",
             ));
         }
+        Ok(())
+    }
+
+    /// Steps 2–4 of [`Self::record_observed_lineage`]: every check, **no append**
+    /// and no write of any kind (a read of the two ends only), so a batch can check
+    /// all its items before appending any (PR 20a,
+    /// [`Self::record_observed_lineage_batch`]). The gate is the caller's.
+    pub(super) fn check_observed_lineage(
+        &self,
+        execution_id: i64,
+        from: (&str, u32),
+        to: (&str, u32),
+        kind: RelationKind,
+        actor: &str,
+    ) -> Result<CheckedLineage> {
         // 2. Actor.
         let actor = validate_actor(actor, WHAT_LINEAGE)?;
         // 3. Inputs.
@@ -796,6 +831,10 @@ impl CatalogStore {
         let (to_path, to_rev) = to;
         check_path(from_path, WHAT_LINEAGE)?;
         check_path(to_path, WHAT_LINEAGE)?;
+        // PR 20a: no lineage row lands under the reserved `system` namespace (the
+        // rows are keyed by the source; a `system` target is refused too).
+        super::v2_api::refuse_system_path(from_path, WHAT_LINEAGE)?;
+        super::v2_api::refuse_system_path(to_path, WHAT_LINEAGE)?;
         check_revision(from_path, from_rev, WHAT_LINEAGE)?;
         check_revision(to_path, to_rev, WHAT_LINEAGE)?;
         // 4. Ends.
@@ -822,6 +861,31 @@ impl CatalogStore {
                  is not one)"
             )));
         }
+        Ok(CheckedLineage {
+            actor,
+            execution_id,
+            from: (from_path.to_string(), from_rev, from_type),
+            to: (to_path.to_string(), to_rev, to_type),
+            kind,
+            kind_text,
+        })
+    }
+
+    /// Step 5 of [`Self::record_observed_lineage`]: the replay check, then the
+    /// append, for an edge [`Self::check_observed_lineage`] accepted.
+    pub(super) fn append_observed_lineage(
+        &mut self,
+        checked: CheckedLineage,
+    ) -> Result<LineageRecorded> {
+        let CheckedLineage {
+            actor,
+            execution_id,
+            from: (from_path, from_rev, from_type),
+            to: (to_path, to_rev, to_type),
+            kind,
+            kind_text,
+        } = checked;
+        let (from_path, to_path) = (from_path.as_str(), to_path.as_str());
         // 5. Replay check, then append.
         let id: LineageId = (
             from_rev,

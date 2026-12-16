@@ -44,6 +44,19 @@
 //! route-less router whose `map_response` layer
 //! ([`v2::strip_allow_from_auth_refusals`]) removes `Allow` from guard-marked
 //! refusals only, after the app has answered; it changes no other response.
+//!
+//! **v2 writes** ([`v2_write`], roadmap PR 20a) use the same guard shape and the same
+//! refusal bytes: the internal token on every write route (503 unset, 403 missing or
+//! wrong), checked before any extractor and marked for the `Allow` strip. The one
+//! **admin** action — `POST /api/catalog/v2/lifecycle` with `to: "yanked"` — requires
+//! [`ADMIN_TOKEN_ENV`] instead: 503 when that is unset or equal to the internal token,
+//! 403 for any other bearer. The admin token is accepted on no other route.
+//! **Deliberately, an unconfigured deployment refuses everything:** while
+//! [`TOKEN_ENV`] is unset, every v2 route answers 503 `unconfigured`, an admin yank
+//! with a configured [`ADMIN_TOKEN_ENV`] included (settled; no admin-only fallback).
+//! Behind
+//! auth, every v2 write is also gated by `CATALOG_V2_WRITES` (default off): 503
+//! `v2_writes_disabled` before the body is read.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -53,12 +66,22 @@ use catalog_model::CatalogRepository;
 use catalog_store::CatalogStore;
 
 pub mod auth;
+pub mod b64;
 pub mod handlers;
+pub mod idempotency;
+pub mod secret_scan;
 pub mod v2;
+pub mod v2_write;
 
 /// The env var carrying the internal API token, named identically to the server's so a
 /// deployment sets one value.
 pub const TOKEN_ENV: &str = "NOETL_INTERNAL_API_TOKEN";
+
+/// The env var carrying the **admin** token (design §6 `CATALOG_TOKEN_ADMIN`; PR 20a).
+/// **Default unset**, and unset (or blank, or equal to [`TOKEN_ENV`]'s value) means
+/// every admin route answers 503 — there is no fallback to the internal token (owner
+/// sign-off). The only admin action in PR 20a is a lifecycle transition to `yanked`.
+pub const ADMIN_TOKEN_ENV: &str = "CATALOG_TOKEN_ADMIN";
 
 /// The repository the API serves, behind the single-writer mutex.
 ///
@@ -104,34 +127,71 @@ pub struct ApiState {
     /// repository is not a `catalog_store::CatalogStore`, in which case every v2 read
     /// answers 503 and the v1 routes are unaffected.
     pub(crate) concrete: Option<ConcreteStore>,
+    /// The **admin** token ([`ADMIN_TOKEN_ENV`], PR 20a), already normalised: `None`
+    /// when it is unset, blank, or **equal to the internal token** — all three mean
+    /// "unconfigured", so every admin route answers 503. Never a fallback to the
+    /// internal token (owner sign-off: a deviation from §6's "defaults to the
+    /// internal token").
+    pub(crate) admin_token: Option<String>,
+    /// The v2 writes' `Idempotency-Key` replay cache ([`idempotency`]). In memory,
+    /// shared by every clone of this state, lost on restart.
+    pub(crate) idempotency: Arc<Mutex<idempotency::IdempotencyCache>>,
 }
 
 impl ApiState {
-    /// Reads the expected token from [`TOKEN_ENV`]. An unset or blank value is `None`.
+    /// Reads the expected token from [`TOKEN_ENV`] and the admin token from
+    /// [`ADMIN_TOKEN_ENV`]. An unset or blank value is `None`; an admin token equal to
+    /// the internal token is `None` too (a warning is logged once, never the value).
     ///
     /// Takes any [`CatalogRepository`]; the binary passes a `catalog_store::CatalogStore`.
     pub fn new<S: CatalogRepository + Send + 'static>(store: S) -> Self {
         let token = std::env::var(TOKEN_ENV)
             .ok()
             .filter(|v| !v.trim().is_empty());
+        let admin = std::env::var(ADMIN_TOKEN_ENV).ok();
+        Self::build(store, token).with_admin_token(admin)
+    }
+
+    /// Explicit token, for tests and for a caller that sources it elsewhere. The admin
+    /// token starts unconfigured; set it with [`Self::with_admin_token`].
+    pub fn with_token<S: CatalogRepository + Send + 'static>(
+        store: S,
+        token: Option<String>,
+    ) -> Self {
+        Self::build(store, token.filter(|v| !v.trim().is_empty()))
+    }
+
+    /// Set the admin token (PR 20a). An unset or blank value, or one equal to the
+    /// internal token, leaves admin routes **unconfigured** (503); the equal case logs
+    /// a warning once per process, never the value. Call it after the internal token
+    /// is set (both constructors do).
+    pub fn with_admin_token(mut self, admin: Option<String>) -> Self {
+        let admin = admin.filter(|v| !v.trim().is_empty());
+        let equal = match (&admin, &self.token) {
+            (Some(a), Some(t)) => auth::constant_time_eq(a.trim().as_bytes(), t.trim().as_bytes()),
+            _ => false,
+        };
+        if equal {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "{ADMIN_TOKEN_ENV} equals {TOKEN_ENV}; treating the admin token as \
+                     unconfigured, so admin routes answer 503"
+                );
+            });
+        }
+        self.admin_token = if equal { None } else { admin };
+        self
+    }
+
+    fn build<S: CatalogRepository + Send + 'static>(store: S, token: Option<String>) -> Self {
         let (store, concrete) = share(store);
         Self {
             store,
             token,
             concrete,
-        }
-    }
-
-    /// Explicit token, for tests and for a caller that sources it elsewhere.
-    pub fn with_token<S: CatalogRepository + Send + 'static>(
-        store: S,
-        token: Option<String>,
-    ) -> Self {
-        let (store, concrete) = share(store);
-        Self {
-            store,
-            token: token.filter(|v| !v.trim().is_empty()),
-            concrete,
+            admin_token: None,
+            idempotency: Arc::new(Mutex::new(idempotency::IdempotencyCache::new())),
         }
     }
 }
@@ -245,5 +305,9 @@ fn routes(state: ApiState) -> Router {
         .route("/metrics", get(handlers::metrics))
         // --- the v2 read API (roadmap PR 19): reads only, every one behind the token ---
         .merge(v2::routes(&state))
+        // --- the v2 write API (roadmap PR 20a), behind the token and the v2 gate ---
+        // Merged after the reads: `/api/catalog/v2/pointers` is on both (GET read,
+        // POST write), and axum merges the two method routers of that one path.
+        .merge(v2_write::routes(&state))
         .with_state(state)
 }

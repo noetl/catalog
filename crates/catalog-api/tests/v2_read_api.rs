@@ -1743,22 +1743,39 @@ async fn the_v2_surface_has_no_write_method() {
             if other == method {
                 continue;
             }
+            // PR 20a: a method a read path serves as a **write** is one of the
+            // declared write routes (tests/v2_write_api.rs covers it); every other
+            // method on a read path is still not routed.
+            if is_declared_write(other, &path) {
+                continue;
+            }
             let body = (other != "GET").then(|| "{}".to_string());
             let a = call(&f.app, request(other, &path, Auth::Valid, body)).await;
             let routed = format!("{other} {path} must not be routed");
             assert_eq!(a.status, StatusCode::METHOD_NOT_ALLOWED, "{routed}");
         }
     }
-    // The v2 writes, rdeps and audit of §4.3 do not exist in PR 19.
-    let absent = [
+    // PR 20a: the §4.3 writes exist now, each exactly a declared write route
+    // (`v2_write::ROUTES`; tests/v2_write_api.rs checks that list against the router).
+    let writes = [
         ("POST", "/api/catalog/v2/publish"),
         ("POST", "/api/catalog/v2/import"),
         ("PUT", "/api/catalog/v2/tags/ns/app"),
+        ("DELETE", "/api/catalog/v2/tags/ns/app"),
         ("POST", "/api/catalog/v2/lifecycle"),
         ("POST", "/api/catalog/v2/pointers"),
         ("POST", "/api/catalog/v2/lineage/observed"),
+    ];
+    for (method, uri) in writes {
+        assert!(is_declared_write(method, uri), "{method} {uri}");
+    }
+    // rdeps and audit of §4.3, and PR 20b's bundle / key / trust writes, do not exist.
+    let absent = [
         ("GET", "/api/catalog/v2/rdeps/ns/app"),
         ("GET", "/api/catalog/v2/audit/ns/app"),
+        ("POST", "/api/catalog/v2/publish/bundle"),
+        ("POST", "/api/catalog/v2/keys"),
+        ("POST", "/api/catalog/v2/trust"),
     ];
     for (method, uri) in absent {
         let body = (method != "GET").then(|| "{}".to_string());
@@ -1799,6 +1816,42 @@ async fn unknown_paths_are_untouched_by_the_v2_guard() {
             }
         }
     }
+}
+
+/// Whether `(method, uri)` is one of the PR 20a write routes
+/// ([`catalog_api::v2_write::ROUTES`]); a `{*path}` template matches any non-empty
+/// rest of the URI.
+fn is_declared_write(method: &str, uri: &str) -> bool {
+    catalog_api::v2_write::ROUTES.iter().any(|(m, template)| {
+        let path_matches = match template.strip_suffix("{*path}") {
+            Some(prefix) => uri
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty()),
+            None => uri == *template,
+        };
+        *m == method && path_matches
+    })
+}
+
+/// The `Allow` methods of a v2 path: every method the read and write route lists
+/// declare for it (`get` also serves `HEAD`), as a set (axum's merge order is not
+/// part of the contract).
+fn allowed_methods(template: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let all = ROUTES.iter().chain(catalog_api::v2_write::ROUTES.iter());
+    for (m, p) in all {
+        if *p == template {
+            out.insert(m.to_string());
+            if *m == "GET" {
+                out.insert("HEAD".to_string());
+            }
+        }
+    }
+    out
+}
+
+fn method_set(allow: &str) -> BTreeSet<String> {
+    allow.split(',').map(|m| m.trim().to_string()).collect()
 }
 
 /// The `(method, path)` pairs [`catalog_api::v2::routes`] registers, read from its
@@ -1873,8 +1926,12 @@ async fn routes_const_is_exactly_what_the_router_serves() {
     };
     for (method, path) in ROUTES {
         let uri = concrete(path);
-        // What axum advertises for the path: `get` also serves HEAD.
-        let allow = if method == "GET" { "GET,HEAD" } else { "POST" };
+        // What axum advertises for the path: `get` also serves HEAD; PR 20a: a read
+        // path that also serves a write (`/pointers`: GET read, POST write) advertises
+        // both (compared as a set).
+        let allow = allowed_methods(path);
+        let read_allow = if method == "GET" { "GET,HEAD" } else { "POST" };
+        assert!(method_set(read_allow).is_subset(&allow), "{path}");
         for other in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
             let body = (other != "GET").then(|| "{}".to_string());
             let a = call(&f.app, request(other, &uri, Auth::Absent, body)).await;
@@ -1889,13 +1946,18 @@ async fn routes_const_is_exactly_what_the_router_serves() {
             if other == method {
                 continue;
             }
+            // PR 20a: a write this path serves (tests/v2_write_api.rs).
+            if is_declared_write(other, &uri) {
+                continue;
+            }
             // With a valid token: axum's own 405, its `Allow` included.
             let ob = (other != "GET").then(|| "{}".to_string());
             let v = call(&f.app, request(other, &uri, Auth::Valid, ob)).await;
             let vwhat = format!("{other} {uri} (token): {} {}", v.status, v.text());
             assert_eq!(v.status, StatusCode::METHOD_NOT_ALLOWED, "{vwhat}");
             assert!(v.bytes.is_empty(), "{vwhat}");
-            assert_eq!(allow_of(&v).as_deref(), Some(allow), "{vwhat}");
+            let advertised = allow_of(&v).map(|a| method_set(&a));
+            assert_eq!(advertised.as_ref(), Some(&allow), "{vwhat}");
         }
         let body = (method != "GET").then(|| "{}".to_string());
         let served = call(&f.app, request(method, &uri, Auth::Valid, body)).await;
@@ -1919,17 +1981,31 @@ async fn routes_const_is_exactly_what_the_router_serves() {
         } else {
             // A POST-only path does not serve HEAD: axum's 405 with its `Allow`.
             assert_eq!(h.status, StatusCode::METHOD_NOT_ALLOWED, "{hwhat}");
-            assert_eq!(allow_of(&h).as_deref(), Some(allow), "{hwhat}");
+            let advertised = allow_of(&h).map(|a| method_set(&a));
+            assert_eq!(advertised.as_ref(), Some(&allow), "{hwhat}");
         }
         assert!(h.bytes.is_empty(), "{hwhat}");
     }
 
-    // Paths a later PR might add (§4.3) or a typo might serve: not routed at all.
+    // PR 20a routed these four §4.3 write paths (and only with their declared
+    // methods: tests/v2_write_api.rs); they are no longer "unrouted".
+    for (method, uri) in [
+        ("POST", "/api/catalog/v2/publish"),
+        ("POST", "/api/catalog/v2/import"),
+        ("PUT", "/api/catalog/v2/tags/ns/app"),
+        ("POST", "/api/catalog/v2/lifecycle"),
+    ] {
+        assert!(is_declared_write(method, uri), "{method} {uri}");
+    }
+    // Paths a later PR might add (§4.3, PR 20b) or a typo might serve: not routed.
     let unrouted = [
-        "/api/catalog/v2/publish",
-        "/api/catalog/v2/import",
-        "/api/catalog/v2/tags/ns/app",
-        "/api/catalog/v2/lifecycle",
+        "/api/catalog/v2/publish/bundle",
+        "/api/catalog/v2/keys",
+        "/api/catalog/v2/keys/k1",
+        "/api/catalog/v2/trust",
+        "/api/catalog/v2/import/x",
+        "/api/catalog/v2/tags",
+        "/api/catalog/v2/lifecycle/x",
         "/api/catalog/v2/rdeps/ns/app",
         "/api/catalog/v2/audit/ns/app",
         "/api/catalog/v2/resolve/ns/app",

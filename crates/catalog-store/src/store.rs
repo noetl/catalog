@@ -255,6 +255,15 @@ mod pointers;
 // type/attribute sets). A child module so it can use `StoreCandidates`.
 mod reads;
 pub use reads::{DigestScan, RefResolution};
+// PR 20a: the generic (API-facing) v2 writes — publish/import with the `system`
+// namespace and managed types refused and the import conflicts typed, and the
+// all-or-nothing observed-lineage batch. A child module for the same reason.
+mod v2_api;
+pub use v2_api::{
+    is_managed_media_type, is_managed_resource_type, is_system_path, ImportConflict,
+    LineageBatchError, ObservedLineage, V2WriteError, MANAGED_MEDIA_TYPES, MANAGED_RESOURCE_TYPES,
+    MAX_LINEAGE_BATCH,
+};
 
 /// Convert EHDB's error into the catalog's, **variant for variant**.
 ///
@@ -474,6 +483,31 @@ enum PublishPlan {
     Dedup { revision: u32, op_seq: u64 },
     /// Append a new revision.
     Append { revision: u32 },
+}
+
+/// A publish/import refusal with the **import conflicts typed** (PR 20a), so the
+/// generic import ([`CatalogStore::import_generic`]) reports them without anyone
+/// parsing message text. The raw [`CatalogStore::publish`] / [`CatalogStore::import`]
+/// flatten it back to the [`CatalogError`] they always returned (same variant, same
+/// text): [`PublishFailure::into_catalog`].
+#[derive(Debug)]
+enum PublishFailure {
+    Catalog(CatalogError),
+    Import(v2_api::ImportConflict, CatalogError),
+}
+
+impl From<CatalogError> for PublishFailure {
+    fn from(e: CatalogError) -> Self {
+        PublishFailure::Catalog(e)
+    }
+}
+
+impl PublishFailure {
+    fn into_catalog(self) -> CatalogError {
+        match self {
+            PublishFailure::Catalog(e) | PublishFailure::Import(_, e) => e,
+        }
+    }
 }
 
 impl CatalogStore {
@@ -1044,7 +1078,8 @@ impl CatalogStore {
     /// 1. **The v2 gate.** A lifecycle op is v2-only; with v2 writes off it is
     ///    refused with `invalid identifier: v2 write refused: a lifecycle op …`
     ///    (HTTP 400 class), whatever else is wrong with the request.
-    /// 2. `path` is not a synthetic key; `actor`, trimmed, is non-empty, at most
+    /// 2. `path` is not a synthetic key and (PR 20a) not in the reserved `system`
+    ///    namespace; `actor`, trimmed, is non-empty, at most
     ///    [`MAX_ACTOR_BYTES`] and free of control characters (it is stored trimmed);
     ///    `reason`, when given, is not blank and at most
     ///    [`MAX_LIFECYCLE_REASON_BYTES`]; `at` is not negative; `to` is a valid value
@@ -1088,6 +1123,8 @@ impl CatalogStore {
         }
         assert_forward_path_is_not_a_synthetic_key(path)
             .map_err(CatalogError::InvalidIdentifier)?;
+        // PR 20a: the reserved `system` namespace is written only by internal seeding.
+        v2_api::refuse_system_path(path, "a lifecycle op")?;
         let actor = validate_actor(&actor, "a lifecycle op")?;
         let bad = |m: String| Err(CatalogError::InvalidIdentifier(m));
         if let Some(r) = &reason {
@@ -1243,9 +1280,12 @@ impl CatalogStore {
     /// persisted-format change outside §2.1's list, so an owner decision for a later
     /// PR.
     ///
-    /// **Not done here** (later PRs): extraction of edges/attributes (a publish
-    /// writes no c2/c3 rows), the secret-material scan (PR 20), refusing the
-    /// reserved `system` namespace (PR 20), and HTTP routes (PR 20).
+    /// **Not done here**: extraction of edges/attributes (a publish writes no c2/c3
+    /// rows). PR 20a's refusals of the reserved `system` namespace and of managed
+    /// resource types are in [`Self::publish_generic`] / [`Self::import_generic`]
+    /// (what the HTTP routes call), not here: this raw method stays the internal
+    /// entry point (typed writers, fixtures). The secret-material scan is
+    /// `catalog-api`'s (it parses the request).
     pub fn publish(&mut self, req: PublishRequest) -> Result<Published> {
         self.publish_or_import(req, None, PointerTypes::Refused)
     }
@@ -1310,6 +1350,18 @@ impl CatalogStore {
         import: Option<u32>,
         pointer_types: PointerTypes,
     ) -> Result<Published> {
+        self.publish_or_import_typed(req, import, pointer_types)
+            .map_err(PublishFailure::into_catalog)
+    }
+
+    /// [`Self::publish_or_import`] with the import conflicts typed (PR 20a); the
+    /// rendered errors are identical.
+    fn publish_or_import_typed(
+        &mut self,
+        req: PublishRequest,
+        import: Option<u32>,
+        pointer_types: PointerTypes,
+    ) -> std::result::Result<Published, PublishFailure> {
         let what = if import.is_some() {
             "an import"
         } else {
@@ -1319,7 +1371,8 @@ impl CatalogStore {
         if !self.v2_writes {
             return Err(v2_write_refused(&format!(
                 "{what} (a registration carrying `Entity.meta` and an envelope `actor`)"
-            )));
+            ))
+            .into());
         }
         // 1b. PR 15 (D3): a public publish/import of a pointer type is refused
         // before anything parses the content; only `register_pointer` (which writes
@@ -1333,7 +1386,8 @@ impl CatalogStore {
             return Err(CatalogError::InvalidIdentifier(format!(
                 "{:?}: revision 0 cannot be imported; revisions start at 1",
                 req.path
-            )));
+            ))
+            .into());
         }
         let entity = Entity {
             resource_type: req.resource_type,
@@ -1428,7 +1482,8 @@ impl CatalogStore {
         digest: &Digest,
         ops: &[EntityOp],
         import: Option<u32>,
-    ) -> Result<PublishPlan> {
+    ) -> std::result::Result<PublishPlan, PublishFailure> {
+        use v2_api::ImportConflict;
         let path = &entity.path;
         let wanted = recorded_semver(entity);
         let recorded = Self::recorded_by_version(ops);
@@ -1476,7 +1531,8 @@ impl CatalogStore {
         match import {
             None => {
                 if !holding.is_empty() {
-                    return Self::dedup_or_label_conflict(path, &holding, wanted);
+                    return Self::dedup_or_label_conflict(path, &holding, wanted)
+                        .map_err(PublishFailure::from);
                 }
                 Self::check_semver_free(path, &recorded, wanted)?;
                 Ok(PublishPlan::Append { revision: next? })
@@ -1484,13 +1540,18 @@ impl CatalogStore {
             Some(revision) => {
                 if let Some((seq, e)) = recorded.get(&revision) {
                     if holds_content(e, digest, &entity.content_sha256) {
-                        return Self::dedup_or_label_conflict(path, &[(revision, *seq, e)], wanted);
+                        let same = [(revision, *seq, e)];
+                        return Self::dedup_or_label_conflict(path, &same, wanted)
+                            .map_err(PublishFailure::from);
                     }
-                    return Err(CatalogError::AlreadyExists(format!(
-                        "{path:?} revision {revision} is already recorded with a different \
-                         canonical digest; an import never overwrites a revision (content not \
-                         echoed)"
-                    )));
+                    return Err(PublishFailure::Import(
+                        ImportConflict::Collision,
+                        CatalogError::AlreadyExists(format!(
+                            "{path:?} revision {revision} is already recorded with a different \
+                             canonical digest; an import never overwrites a revision (content \
+                             not echoed)"
+                        )),
+                    ));
                 }
                 let expected = expected?;
                 if revision > expected {
@@ -1503,25 +1564,34 @@ impl CatalogStore {
                     } else {
                         String::new()
                     };
-                    return Err(CatalogError::InvalidState(format!(
-                        "import gap: {path:?} has revisions up to {max}; the next expected \
-                         revision is {expected}, refusing revision {revision} — back-fill the \
-                         missing revisions in order{orphan_note}"
-                    )));
+                    return Err(PublishFailure::Import(
+                        ImportConflict::Gap { expected },
+                        CatalogError::InvalidState(format!(
+                            "import gap: {path:?} has revisions up to {max}; the next expected \
+                             revision is {expected}, refusing revision {revision} — back-fill \
+                             the missing revisions in order{orphan_note}"
+                        )),
+                    ));
                 }
                 if revision < expected {
-                    return Err(CatalogError::InvalidState(format!(
-                        "import hole: {path:?} revision {revision} was never recorded and lies \
-                         below the next expected revision {expected}; an import never fills a \
-                         hole in a path's history"
-                    )));
+                    return Err(PublishFailure::Import(
+                        ImportConflict::Hole { expected },
+                        CatalogError::InvalidState(format!(
+                            "import hole: {path:?} revision {revision} was never recorded and \
+                             lies below the next expected revision {expected}; an import never \
+                             fills a hole in a path's history"
+                        )),
+                    ));
                 }
                 if orphaned(revision) {
-                    return Err(CatalogError::InvalidState(format!(
-                        "import refused: {path:?} revision {revision} was never registered but \
-                         already carries archive/restore ops (an orphan legacy archive); \
-                         importing it would create a revision born archived"
-                    )));
+                    return Err(PublishFailure::Import(
+                        ImportConflict::Orphan,
+                        CatalogError::InvalidState(format!(
+                            "import refused: {path:?} revision {revision} was never registered \
+                             but already carries archive/restore ops (an orphan legacy \
+                             archive); importing it would create a revision born archived"
+                        )),
+                    ));
                 }
                 // An earlier revision holding the same digest does not block the
                 // import (§3.4, §7 row 12, ADR-2): the server's history is replayed
@@ -1732,7 +1802,8 @@ impl CatalogStore {
     ///
     /// 1. **The v2 gate.** With v2 writes off: `invalid identifier: v2 write refused:
     ///    a tag move …` (HTTP 400 class, as PR 6/11/12), whatever else is wrong.
-    /// 2. **Path:** a canonical [`CatalogPath`] (so never a `\u{1}` synthetic key).
+    /// 2. **Path:** a canonical [`CatalogPath`] (so never a `\u{1}` synthetic key),
+    ///    not in the reserved `system` namespace (PR 20a).
     /// 3. **Actor:** the shared rules of `validate_actor` (non-empty after trimming,
     ///    at most [`MAX_ACTOR_BYTES`], no control characters; stored trimmed).
     /// 4. **Tag, revision, reference** (`invalid identifier:`): `tag` passes
@@ -1954,6 +2025,8 @@ impl CatalogStore {
         // same backstop every forward write has.
         assert_forward_path_is_not_a_synthetic_key(path).map_err(bad)?;
         assert_forward_path_is_not_a_reverse_key(path).map_err(bad)?;
+        // PR 20a: the reserved `system` namespace is written only by internal seeding.
+        v2_api::refuse_system_path(path, what)?;
         let actor = validate_actor(actor, what)?;
         validate_tag_name(tag).map_err(|e| bad(format!("{what}: {e}")))?;
         check_tag_reference(path, tag).map_err(|e| bad(format!("{what}: {e}")))?;
