@@ -1,0 +1,5 @@
+{
+  "body": "Expected request with `Content-Type: application/json`",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 415
+}

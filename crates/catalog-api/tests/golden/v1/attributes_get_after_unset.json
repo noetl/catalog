@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/child\",\"lang\":null,\"languages\":[\"de\"],\"count\":4,\"attributes\":{\"exposed_in_ui\":{\"entity_id\":0,\"name\":\"exposed_in_ui\",\"value\":{\"type\":\"flag\",\"value\":true}},\"extra\":{\"entity_id\":0,\"name\":\"extra\",\"value\":{\"type\":\"json\",\"value\":{\"a\":[1,2]}}},\"owner\":{\"entity_id\":0,\"name\":\"owner\",\"value\":{\"type\":\"text\",\"value\":\"ops\"}},\"retries\":{\"entity_id\":0,\"name\":\"retries\",\"value\":{\"type\":\"integer\",\"value\":3}}}}",
+  "content_type": "application/json",
+  "status": 200
+}

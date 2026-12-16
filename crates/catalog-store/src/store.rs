@@ -250,6 +250,11 @@ mod graph;
 // PR 15: pointer registration, the `sys.at_uri.*` URI index and observed lineage. A
 // child module for the same reason.
 mod pointers;
+// PR 19: read-only projections for the v2 read API (resolve one reference or a batch
+// sharing one digest scan, blob and lock lookup by digest, the complete `search`
+// type/attribute sets). A child module so it can use `StoreCandidates`.
+mod reads;
+pub use reads::{DigestScan, RefResolution};
 
 /// Convert EHDB's error into the catalog's, **variant for variant**.
 ///
@@ -1644,8 +1649,9 @@ impl CatalogStore {
     ///
     /// Lists what `publish` / `import` (and the `tick()` repair) indexed. A legacy
     /// v1 revision, or one written by a raw meta-carrying `register`, has no index
-    /// row and is not listed, even when its body has this digest (a PR 19 bare-digest
-    /// resolve must decide whether to also consult forward rows).
+    /// row and is not listed, even when its body has this digest. The PR 19 digest
+    /// lookups (`blob`, bare-digest `resolve`) therefore union this with a forward
+    /// scan ([`Self::digest_candidate_paths`]).
     ///
     /// ⚠ **Lifecycle and archive are not applied.** Revision-index rows are always
     /// live (nothing tombstones them), so the returned revision may be **yanked or

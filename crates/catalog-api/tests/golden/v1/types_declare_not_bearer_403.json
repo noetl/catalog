@@ -1,0 +1,5 @@
+{
+  "body": "Authorization header must use the Bearer scheme",
+  "content_type": "text/plain; charset=utf-8",
+  "status": 403
+}

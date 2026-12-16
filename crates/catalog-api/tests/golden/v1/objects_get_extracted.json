@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/parent\",\"latest\":{\"resource_type\":\"playbook\",\"path\":\"snap/parent\",\"version\":1,\"entity_id\":0,\"content\":\"kind: Playbook\\nmetadata:\\n  path: snap/parent\\nworkflow:\\n  - step: start\\n    tool:\\n      kind: postgres\\n      auth: snap_secret\\n  - step: call_child\\n    tool:\\n      kind: playbook\\n      path: snap/child\\n\",\"content_sha256\":\"5d0fb0ff025d27adaa6e2fcacf5d23455e9484e37aea7fb2d5ccdbd89189c674\"},\"versions\":[{\"resource_type\":\"playbook\",\"path\":\"snap/parent\",\"version\":1,\"entity_id\":0,\"content\":\"kind: Playbook\\nmetadata:\\n  path: snap/parent\\nworkflow:\\n  - step: start\\n    tool:\\n      kind: postgres\\n      auth: snap_secret\\n  - step: call_child\\n    tool:\\n      kind: playbook\\n      path: snap/child\\n\",\"content_sha256\":\"5d0fb0ff025d27adaa6e2fcacf5d23455e9484e37aea7fb2d5ccdbd89189c674\"}]}",
+  "content_type": "application/json",
+  "status": 200
+}

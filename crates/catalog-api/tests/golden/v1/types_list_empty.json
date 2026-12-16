@@ -1,0 +1,5 @@
+{
+  "body": "{\"known_noetl_types\":[\"playbook\",\"credential\",\"mcp\",\"agent\",\"memory\",\"subscription\",\"tool\",\"wasm_module\",\"bundle\",\"schema\",\"lock\",\"dataset\",\"artifact\",\"model\",\"publisher_key\",\"trust_policy\"],\"declared_here\":[]}",
+  "content_type": "application/json",
+  "status": 200
+}

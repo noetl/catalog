@@ -1,0 +1,5 @@
+{
+  "body": "{\"enforced_on\":\"POST /api/catalog/attributes — an explicit write, where a caller asserts a fact\",\"not_enforced_on\":\"extraction during registration — a document declaring a value noetl rejects is still catalogued, because recording it is how anyone finds it\",\"constraints\":[{\"attribute\":\"spec.source\",\"allowed\":[\"pubsub\",\"nats\",\"kafka\",\"webhook\"]},{\"attribute\":\"spec.mode\",\"allowed\":[\"pull\",\"push\"]},{\"attribute\":\"spec.activation\",\"allowed\":[\"continuous\",\"scheduled\"]},{\"attribute\":\"uses_tool.<kind>\",\"allowed\":[\"http\",\"postgres\",\"duckdb\",\"ducklake\",\"python\",\"workbook\",\"playbook\",\"playbooks\",\"secrets\",\"iterator\",\"container\",\"script\",\"snowflake\",\"transfer\",\"snowflake_transfer\",\"gcs\",\"gateway\",\"nats\",\"shell\",\"artifact\",\"noop\",\"task_sequence\",\"rhai\",\"subscription\",\"wasm\"]}]}",
+  "content_type": "application/json",
+  "status": 200
+}

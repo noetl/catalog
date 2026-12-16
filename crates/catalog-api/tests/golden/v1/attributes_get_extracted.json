@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/parent\",\"lang\":null,\"languages\":[],\"count\":3,\"attributes\":{\"uses_credential.snap_secret\":{\"entity_id\":0,\"name\":\"uses_credential.snap_secret\",\"value\":{\"type\":\"flag\",\"value\":true}},\"uses_tool.playbook\":{\"entity_id\":0,\"name\":\"uses_tool.playbook\",\"value\":{\"type\":\"flag\",\"value\":true}},\"uses_tool.postgres\":{\"entity_id\":0,\"name\":\"uses_tool.postgres\",\"value\":{\"type\":\"flag\",\"value\":true}}}}",
+  "content_type": "application/json",
+  "status": 200
+}

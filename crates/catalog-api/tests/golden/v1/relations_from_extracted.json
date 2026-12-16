@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/parent\",\"count\":1,\"edges\":[{\"to_path\":\"snap/child\",\"to_type\":\"playbook\",\"kind\":\"invokes\"}]}",
+  "content_type": "application/json",
+  "status": 200
+}

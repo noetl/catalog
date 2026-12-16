@@ -1,0 +1,5 @@
+{
+  "body": "{\"path\":\"snap/child\",\"lang\":\"de\",\"languages\":[\"de\",\"en\"],\"count\":6,\"attributes\":{\"display_name\":{\"entity_id\":0,\"name\":\"display_name\",\"value\":{\"type\":\"text\",\"value\":\"Kind\"},\"lang\":\"de\"},\"exposed_in_ui\":{\"entity_id\":0,\"name\":\"exposed_in_ui\",\"value\":{\"type\":\"flag\",\"value\":true}},\"extra\":{\"entity_id\":0,\"name\":\"extra\",\"value\":{\"type\":\"json\",\"value\":{\"a\":[1,2]}}},\"labels.team\":{\"entity_id\":0,\"name\":\"labels.team\",\"value\":{\"type\":\"text\",\"value\":\"core\"}},\"owner\":{\"entity_id\":0,\"name\":\"owner\",\"value\":{\"type\":\"text\",\"value\":\"ops\"}},\"retries\":{\"entity_id\":0,\"name\":\"retries\",\"value\":{\"type\":\"integer\",\"value\":3}}}}",
+  "content_type": "application/json",
+  "status": 200
+}
