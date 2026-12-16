@@ -1,0 +1,48 @@
+# SYNTHETIC (written for roadmap PR 17; not copied from upstream).
+# Shapes: noetl/tools src/tools/playbook.rs `PlaybookConfig {path, catalog_id, version, args,
+# remote, digest}`; noetl/docs reference/playbook/steps/playbook.md; the version grammar is
+# design/unified-catalog.md §2.2. One step per constraint class, each on its own path.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: child_constraints
+  path: synthetic/child_constraints
+workflow:
+  - step: bare
+    tool: { kind: playbook, path: lib/bare }
+  - step: latest
+    tool: { kind: playbook, path: lib/latest, version: latest }
+  - step: revision_int
+    tool: { kind: playbook, path: lib/rev_int, version: 3 }
+  - step: revision_text
+    tool: { kind: playbook, path: lib/rev_text, version: "7" }
+  - step: exact_semver
+    tool: { kind: playbook, path: lib/semver, version: 1.4.2 }
+  - step: range
+    tool: { kind: playbook, path: lib/range, version: "^1.4" }
+  - step: tag
+    tool: { kind: playbook, path: lib/tag, version: prod }
+  - step: digest_field
+    tool:
+      kind: playbook
+      path: lib/digest
+      digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  - step: digest_as_version
+    tool:
+      kind: playbook
+      path: lib/digest_v
+      version: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  - step: inline
+    tool: { kind: playbook, path: "lib/inline@5" }
+  - step: remote
+    tool: { kind: playbook, path: "noetl://ni-peer/lib/remote@2", remote: delegate }
+  - step: peer_import
+    tool: { kind: playbook, path: peer/ni-peer/lib/imported }
+  - step: args_path
+    tool: { kind: playbook, args: { path: lib/from_args } }
+  - step: sequence_form
+    tool:
+      - name: t1
+        kind: playbook
+        path: lib/seq
+        version: 2

@@ -50,8 +50,23 @@
 //! `uses_credential.*` facts — go through **one** iterative, depth-capped walker (roadmap
 //! PR 16). Before that the facts read only a mapping-form `tool:` on top-level steps, the
 //! same partial-reader defect in miniature.
+//!
+//! # Dependency declarations (roadmap PR 17)
+//!
+//! [`find_dependencies`] reads what a playbook *depends on* — child playbooks (with
+//! their version/digest constraint), wasm plugins, MCP servers, agent tools and
+//! credentials — as [`catalog_model::DependencySpec`]s, plus literal locators, with
+//! denominators. It is **report-only**: [`find_references`] and therefore every
+//! registration path are unchanged, and nothing writes a `DependsOn` edge yet. See the
+//! [`deps`] module docs.
 
 #![forbid(unsafe_code)]
+
+pub mod deps;
+
+pub use deps::{
+    find_dependencies, DependencyCounts, DependencyExtraction, FoundDependency, FoundLocator,
+};
 
 use catalog_model::{Attribute, AttributeValue, EntityRef, Provenance, Relation, RelationKind};
 
@@ -367,11 +382,20 @@ fn tool_facts(doc: &serde_yaml::Value) -> ToolFacts {
 /// ⚠ Scalar strings only — see the safety note on [`collect_playbook_facts`]. A
 /// templated alias (`{{ db_credential }}`) names a binding, not a credential, so
 /// cataloguing it would assert a dependency on something that does not exist under
-/// that name. Nested `auth` beneath a tool (a mapping-form `auth:` carrying an alias,
-/// a `keychain[]`) is roadmap PR 17.
+/// that name. [`find_dependencies`] (PR 17) applies the same empty/templated rule to
+/// the same scalar, but on the **untrimmed** text, and rejects an alias containing
+/// whitespace (leading or trailing included), `:` or `://` rather than trimming it
+/// (`deps::alias_outcome`); this function and the `uses_credential.*` facts are
+/// unchanged by that. Nested `auth` beneath a tool (a mapping-form `auth:`,
+/// `script.source.auth`) is still not read.
 fn credential_alias(tool: &serde_yaml::Value) -> Option<String> {
     let alias = tool.get(serde_yaml::Value::from("auth"))?.as_str()?.trim();
     (!alias.is_empty() && !alias.contains("{{")).then(|| alias.to_string())
+}
+
+/// A mapping or sequence: something [`walk_tools`] would descend into.
+fn is_container(v: &serde_yaml::Value) -> bool {
+    v.as_mapping().is_some() || v.as_sequence().is_some()
 }
 
 /// **The one tool walker**, shared by reference extraction ([`find_references`]) and
@@ -387,18 +411,14 @@ fn credential_alias(tool: &serde_yaml::Value) -> Option<String> {
 /// every sequence item. A mapping value is one tool; a sequence value contributes each
 /// of its items (non-mapping items are passed too and carry nothing). Any other
 /// mapping that merely has a `kind` is **not** a tool, and an agent's `tools[]` is not
-/// interpreted here (roadmap PR 17).
+/// a tool position: [`find_dependencies`] reads those items inside the agent tool
+/// (roadmap PR 17).
 ///
 /// `visit(step, tool)` is called in **document order** (pre-order: a mapping's own
 /// tools before anything beneath it), with the innermost enclosing `step:`/`name:`
 /// as `step` — exactly the order and step text the former recursive reference walker
 /// produced, so `Via::PlaybookTool` is unchanged.
 ///
-/// A mapping or sequence: something [`walk_tools`] would descend into.
-fn is_container(v: &serde_yaml::Value) -> bool {
-    v.as_mapping().is_some() || v.as_sequence().is_some()
-}
-
 /// Iterative (an explicit stack), so document depth can never exhaust the call stack,
 /// and bounded by [`MAX_WALK_DEPTH`]: returns `true` when some branch was truncated.
 fn walk_tools<'a>(

@@ -1,0 +1,31 @@
+# SYNTHETIC (written for roadmap PR 17; not copied from upstream: upstream shows the binding
+# only in a Rust unit test). Shape: noetl/tools src/tools/agent.rs `AgentToolSpec.binding`
+# ("e.g. `playbook: path.yaml`"; its test binds `"playbook": "gmail/list_unread.yaml"`);
+# noetl/docs reference/tools/agent.md ("A playbook-bound `tools:` entry (`playbook: <path>`)");
+# design/unified-catalog.md §4.1 row 4 (`playbook:` or `mcp:`). The upstream file binding
+# `gmail/list_unread.yaml` (a `.yaml` file path, not a catalog path) is counted ambiguous.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: agent_tools
+  path: synthetic/agent_tools
+workflow:
+  - step: assistant
+    tool:
+      kind: agent
+      framework: claude
+      model: "{{ workload.model }}"
+      prompt: "{{ workload.prompt }}"
+      tools:
+        - name: list_unread
+          description: list
+          playbook: gmail/list_unread.yaml
+        - name: cluster
+          mcp: mcp/kubernetes@2
+        - name: dynamic
+          playbook: "{{ ctx.selected_playbook }}"
+        - name: confused
+          playbook: a/b
+          mcp: mcp/b
+        - name: plain_tool
+          description: no binding

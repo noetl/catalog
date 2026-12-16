@@ -1,0 +1,15 @@
+# Provenance: noetl/docs (local read-only clone /Volumes/X10/projects/noetl-docs) @ f179ee9,
+#   docs/reference/playbook/steps/playbook.md lines 26-36, copied verbatim.
+# Added: only the `workflow:` line below (the doc shows a bare step list).
+workflow:
+- step: run_child
+  tool:
+    kind: playbook
+    path: catalog/path/to/child
+    input:
+      user_id: "{{ workload.user_id }}"
+    return_result: true
+    result_step: finish
+  next:
+    arcs:
+      - step: end

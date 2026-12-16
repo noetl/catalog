@@ -1,0 +1,34 @@
+# SYNTHETIC (written for roadmap PR 17; not copied from upstream).
+# `RelationOp::edge_key` is (to_path, to_version, "depends_on"): identical declarations of a
+# path collapse to the first; declarations that disagree (constraint, role or target type)
+# are all dropped, never one picked.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: dedup_conflicts
+  path: synthetic/dedup_conflicts
+workflow:
+  - step: first
+    tool: { kind: playbook, path: lib/shared, version: 2 }
+  - step: second
+    tool:
+      - name: again
+        kind: playbook
+        path: lib/shared
+        version: "2"
+  - step: pin_a
+    tool: { kind: playbook, path: lib/disputed, version: 1 }
+  - step: pin_b
+    tool: { kind: playbook, path: lib/disputed, version: 2 }
+  - step: role_a
+    tool: { kind: playbook, path: lib/dual }
+  - step: role_b
+    tool:
+      kind: agent
+      tools:
+        - name: dual
+          playbook: lib/dual
+  - step: type_a
+    tool: { kind: mcp, server: mcp/clash }
+  - step: type_b
+    tool: { kind: playbook, path: mcp/clash }

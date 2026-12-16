@@ -1,0 +1,37 @@
+# SYNTHETIC (written for roadmap PR 17; not copied from upstream: no upstream example writes
+# a tool-level `plugin:` block). Shape: noetl/docs cli/wasm.md ("`plugin: { path, version,
+# entry? }` names a module in the server's plug-in registry … Giving both `module:` and
+# `plugin:` is an error"); the path/version are those of noetl/docs
+# architecture/system_pool_and_wasm_plugins.md (`system/materialiser`, version 3);
+# design/unified-catalog.md §2.5 and §4.1 row 2.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: wasm_plugin
+  path: synthetic/wasm_plugin
+workflow:
+  - step: materialise
+    tool:
+      kind: wasm
+      plugin:
+        path: system/materialiser
+        version: 3
+        entry: run
+  - step: semver_plugin
+    tool:
+      kind: wasm
+      plugin: { path: system/scorer, version: "^1.2" }
+  - step: local_module
+    tool:
+      kind: wasm
+      module: score.wasm
+      entry: run
+  - step: both_forms
+    tool:
+      kind: wasm
+      module: score.wasm
+      plugin: { path: system/other, version: 1 }
+  - step: templated_plugin
+    tool:
+      kind: wasm
+      plugin: { path: "{{ workload.plugin }}", version: 2 }

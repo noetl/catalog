@@ -1,0 +1,41 @@
+# SYNTHETIC (written for roadmap PR 17; not copied from upstream: upstream transfer
+# `source`/`target` and `result.store` are mappings today). Fields: design/unified-catalog.md
+# §4.1 row 7 (`script.source`, `python.source`, `transfer.source/target`, `result.store`) and
+# noetl/docs reference/tools/python.md (`script.uri`). Report-only: no dependency edges.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: locators
+  path: synthetic/locators
+workflow:
+  - step: copy
+    tool:
+      kind: transfer
+      source: "s3://raw-bucket/orders/2026-12-01.parquet"
+      target: "db://warehouse_rw/public.orders"
+  - step: templated
+    tool:
+      kind: transfer
+      source: "{{ workload.src }}"
+      target: "./local/out.csv"
+  - step: py
+    tool:
+      kind: python
+      source: "noetl://acme/sales/datasets/orders@3"
+      script:
+        uri: ./scripts/run.py
+        source: "gs://code-bucket/run.py"
+  - step: stored
+    tool:
+      kind: http
+      url: https://example.com
+      result:
+        store: "nats://results/exec-1"
+      spec:
+        result:
+          store:
+            kind: auto
+  - step: leaky
+    tool:
+      kind: transfer
+      source: "https://user:SECRET-VALUE-NEVER-COPIED@example.com/data.csv"

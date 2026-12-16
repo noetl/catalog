@@ -166,7 +166,7 @@ share the model's types, or to embed a store. Pick the narrowest one:
 | crate | what it is | depends on EHDB? |
 | :-- | :-- | :-- |
 | `catalog-model` | the types: `Entity`, `ResourceType`, `Attribute`, `Relation`, noetl's known types (six discovered + ten v2) | **no** |
-| `catalog-extract` | reads a playbook source for the references and facts it declares | **no** |
+| `catalog-extract` | reads a playbook source for the references and facts it declares; `find_dependencies` reports its dependency declarations and literal locators (report-only, nothing persisted) | **no** |
 | `catalog-store` | `CatalogStore`: the four EHDB datasets, folds and reverse indexes | yes |
 | `catalog-ingest` | walks a directory or git ref and registers what it finds | yes (via store) |
 | `catalog-api` | the `/api/catalog/*` router and `catalog-server` binary | yes (via store) |
@@ -259,7 +259,7 @@ value union its stored procedures reveal.
 ```
 crates/catalog-model/    the object/attribute/relation model, and noetl's known types (six discovered + ten v2)
 crates/catalog-store/    the four EHDB datasets, the folds, the three reverse indexes
-crates/catalog-extract/  reads a document for the references and facts it declares
+crates/catalog-extract/  reads a document for the references and facts it declares, and (report-only) its dependencies
 crates/catalog-ingest/   walks a source (a dir, or a git ref) and registers what it finds
 crates/catalog-api/      /api/catalog/* — the only interface
 design/catalog-model.md  the design spec
