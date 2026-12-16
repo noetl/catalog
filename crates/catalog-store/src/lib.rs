@@ -58,8 +58,8 @@ pub use datasets::{
     DATASET_C2_RELATION, DATASET_C3_ATTRIBUTE, DATASET_C4_TYPE,
 };
 pub use store::{
-    v2_writes_from_env_value, CatalogStore, PartCounts, Registered, RegisteredRevision,
-    StoreConfig, Ticked, V2_WRITES_ENV,
+    is_ingest_label, v2_writes_from_env_value, CatalogStore, NextRevisionPlan, PartCounts,
+    Registered, RegisteredRevision, StoreConfig, Ticked, BUNDLE_PROVENANCE_PREFIX, V2_WRITES_ENV,
 };
 // The storage-neutral boundary, re-exported so a caller holding a `CatalogStore` can
 // name the trait and error without a second import path.

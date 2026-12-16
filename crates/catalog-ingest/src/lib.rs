@@ -42,6 +42,14 @@ use std::path::{Path, PathBuf};
 
 use catalog_model::{CatalogRepository, Entity};
 
+/// `bundle:<file.noetl>` ingest with signature verification and
+/// `CATALOG_TRUST_CONFIG` enforcement (roadmap PR 18). **CLI-only** in PR 18: the
+/// `POST /api/catalog/ingest` route does not accept it (exposure is PR 21's
+/// ingest-roots work).
+pub mod bundle;
+
+pub use bundle::{ingest_bundle, BundleError, BundleReport, TrustConfig};
+
 /// Why one document was not registered.
 ///
 /// ⚠ Every skip carries its reason. A count of successes alone cannot distinguish "the

@@ -263,10 +263,11 @@ pub trait CatalogRepository {
     ///
     /// `informational` attributes are recorded with the extracted ones; an extracted
     /// attribute of the same name wins. When a **new** revision is appended and its
-    /// attributes (extracted plus informational) carry no
-    /// [`METADATA_VERSION_ATTRIBUTE`] while the path currently has one, it is unset
-    /// (a v1 `Unset` row and a reverse tombstone), so the label never outlives the
-    /// revision it described. A deduplicated call appends nothing, unset included.
+    /// attributes (extracted plus informational) lack an ingest label the path
+    /// currently has — [`METADATA_VERSION_ATTRIBUTE`], or (PR 18) any bundle
+    /// provenance attribute named `ingest.bundle.*` — that attribute is unset (a v1
+    /// `Unset` row and a reverse tombstone), so a label never outlives the revision it
+    /// described. A deduplicated call appends nothing, unset included.
     fn register_next_from_source(
         &mut self,
         entity: Entity,

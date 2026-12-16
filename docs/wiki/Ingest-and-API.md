@@ -78,6 +78,7 @@ From [`crates/catalog-ingest/src/main.rs`](https://github.com/noetl/catalog/blob
 
 ```text
 catalog ingest --store <dir> --source <dir|git:REPO@REF> [--subpath P] [--tick]
+catalog ingest --store <dir> --source bundle:<file.noetl> --namespace <ns> [--tick]
 catalog tick   --store <dir> [--every SECS] [--max-ticks N]
 catalog stats  --store <dir>
 catalog list   --store <dir> [--type NAME]
@@ -88,6 +89,65 @@ catalog metrics  [--store <dir>]
 ```
 
 `--source git:REPO@REF` reads the REF, not the working tree. `tick --every` requires `--max-ticks` (a loop must declare a hard bound).
+
+### Bundle ingest: `--source bundle:<file.noetl>` (roadmap PR 18)
+
+Ingests one noetl/cli `.noetl` bundle (`noetl compile`, optionally `noetl bundle sign`) into `--namespace <ns>`. **CLI-only:** `POST /api/catalog/ingest` does not accept `bundle:` (it answers 400 for any source other than `dir:` / `git:`); exposing it is PR 21's ingest-roots work.
+
+| env | meaning |
+| :-- | :-- |
+| `CATALOG_TRUST_CONFIG` | path to the trust config JSON (below). **Unset, empty, missing, unreadable, non-UTF-8, over 1 MiB, invalid or inconsistent → every bundle is refused** (fail closed). Read once per run. Not consulted by `dir:` / `git:` ingest. |
+
+The trust config uses the PR 5 serde forms of `PublisherKey` and `TrustPolicy`, and nothing else:
+
+```json
+{
+  "publisher_keys": [
+    {"path": "demo/keys/np-<32 hex>", "revision": 1, "id": "np-<32 hex>",
+     "alg": "ML-DSA-87", "public_key_b64": "<standard base64>",
+     "status": {"status": "active"}}
+  ],
+  "trust_policies": [
+    {"namespace": "demo", "revision": 1,
+     "mode": {"mode": "trusted", "publishers": ["np-<32 hex>"]}}
+  ]
+}
+```
+
+Both keys are required, and no other key is allowed at any level, so a CLI private key file (which carries `seed`) is refused rather than half-read. `mode` is `{"mode": "open"}`, `{"mode": "deny_all"}` or `{"mode": "trusted", "publishers": [sorted ids]}`. A revoked key's status is `{"status": "revoked", "at": <epoch micros>, "reason": "…"}`. Each key's `id` must be `np-` + hex(sha256(key))[..32] of its decoded key, and an `ML-DSA-87` key must be 2592 bytes long. Paths and namespaces must be unique.
+
+Enforcement, per target namespace:
+
+* **No policy, `deny_all`, or an unavailable config:** every bundle is refused. This happens right after the archive structure check, before any JSON in the bundle is parsed.
+* **`trusted`:** unsigned bundles are refused. The signer must be in `publishers`, and it must have an **active** `ML-DSA-87` key configured in the namespace whose bytes are exactly the signature's key.
+* **`open`:** unsigned bundles and valid signatures from unknown publishers are admitted. Open is opt-in; an owner sign-off item.
+* **Every mode:** a signer whose key is configured as **revoked** (in any namespace) is refused, and a present signature that is malformed or does not verify is refused.
+
+The bundle itself must be exactly what the CLI writes:
+
+* uncompressed canonical ustar: `manifest.json` first, an optional canonical `signature.json`, then sorted `src/…` regular files;
+* no PAX/GNU records, links, directories or devices;
+* every header byte-identical to the CLI's (mode 0644, uid/gid 0, mtime 0), zero padding, exactly two end blocks and nothing after them;
+* within the caps: 64 MiB per bundle, 16 MiB per member, 4096 members, 240-byte ASCII paths, and at most **16 path components** (a catalog-only cap; the CLI has none).
+
+The signature is ML-DSA-87 with FIPS 204 context `noetl-bundle/v1` over the exact `manifest.json` bytes. The manifest must match every member's size, raw-byte sha256 and playbook digest, its children and entry must be in the bundle, and every file must be a playbook. Each playbook must be `kind: Playbook` with its own `metadata.path` in `--namespace`. A missing or cross-namespace path refuses the whole bundle, as does a path under a reserved typed segment (`<ns>/bundles/…`, `keys`, `trust`, `tools`, `locks`), and the `system` namespace is never a target. Before the first write, every target path (each member and the bundle entity) is run through the store's own read-only registration plan, the same checks the registration makes: its full recorded type history (archived versions included) and whether a next revision can still be allocated (a path at `u32::MAX` cannot).
+
+What is written, **only after every check passes, and only v1 rows** (with `CATALOG_V2_WRITES` off or on):
+
+1. Each member playbook goes through `register_next_from_source`, so the store allocates its revision and an unchanged one is a no-op. It gets the informational attributes `ingest.bundle.source` (`bundle:<manifest sha256>`), `ingest.bundle.manifest_digest`, `ingest.bundle.publisher` (a publisher id or `unsigned`) and `ingest.bundle.path`, plus the usual `labels.metadata_version` rule. An unchanged member appends nothing, so it keeps whatever provenance it already had; the output marks each such member `deduplicated: provenance not recorded`, and the summary counts `provenance_recorded=<n>`.
+2. Last, the bundle entity: resource type `bundle` at `<ns>/bundles/<manifest name>`, whose content is the `Bundle` facade with catalog paths and catalog canonical digests, plus a `SignatureRef` when signed. It carries its `sys.bundle.*` attributes, the same `ingest.bundle.*` ones and `ingest.bundle.semver`. There is no `meta`, since `meta.semver` is a gated v2 field. It is a no-op only when both its content **and** its recorded `ingest.bundle.manifest_digest` are unchanged, so a new manifest whose facade is identical (for example only `version` changed) still gets a new bundle revision with the new digest and semver.
+
+The `ingest.bundle.*` attributes are cleared like `labels.metadata_version`: when a later `dir:` / `git:` ingest (or another bundle) registers a new revision of the path without them, they are unset, so the new content is never attributed to the bundle's publisher.
+
+The lock the manifest implies (member → catalog path, registered revision, canonical digest) is computed and validated in memory and printed. It is **not persisted**: `record_lock`, `DependsOn` edges and `publish` need v2 writes.
+
+A refusal exits non-zero, writes nothing and prints only a category and a fixed reason. The store is opened only after the bundle has verified, so a verification refusal does not even create a store directory; a pre-flight refusal (`type_conflict`, or `store` during pre-flight for an exhausted revision space) happens after the store opens and appends nothing. It never prints key or signature bytes, base64, trust config contents, bundle content or parser messages.
+
+Known limits:
+
+* A member whose content equals its path's latest revision (for example one already ingested from `git:`) is a no-op, so it does not gain this bundle's `ingest.bundle.*` attributes; the output says so for that member.
+* Those attributes are per path, latest wins.
+* Only a store **failure** during the writes (I/O, not a refusal) can stop a run midway; earlier members then stay registered, the error is `store`, and a re-ingest is idempotent. Every refusal the registration can make (a type conflict, including one recorded only on archived versions, or an exhausted revision space) is made by the pre-flight before anything is written.
 
 ⚠ The counters (`catalog_tick_total{outcome}`, `catalog_ingest_total{outcome}`, `catalog_ingest_skipped_total{reason}`) are per-process. A standalone `catalog metrics` shows them as zero *by construction*, because the CLI exits immediately. Their closed label sets are pinned at 0 unconditionally so a scrape is not missing series until something increments them. `catalog_build_info{version}` is not a counter: it is a gauge set to `1` at init, so it reads `1` even in a fresh CLI process.
 

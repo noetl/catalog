@@ -53,6 +53,10 @@
 
 #![forbid(unsafe_code)]
 
+/// The `.noetl` bundle manifest: DTO, checks, member identities and the bundle facade
+/// (roadmap PR 18). Pure; the archive, signature and trust live in `catalog-ingest`.
+pub mod bundle;
+
 use catalog_model::{Attribute, AttributeValue, EntityRef, Provenance, Relation, RelationKind};
 
 /// Where in the document a reference was found.
