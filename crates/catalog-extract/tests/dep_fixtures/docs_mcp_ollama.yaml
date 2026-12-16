@@ -1,0 +1,15 @@
+# Provenance: noetl/docs (local read-only clone /Volumes/X10/projects/noetl-docs) @ f179ee9,
+#   docs/operations/ollama_bridge.md lines 45-55, copied verbatim.
+# Added: only the `workflow:` line below (the doc shows a bare step list).
+workflow:
+- step: cheap_first_pass
+  tool:
+    kind: mcp
+    server: mcp/ollama
+    tool: chat
+    arguments:
+      model: gemma3:4b
+      system: "You triage NoETL execution failures. Be terse."
+      messages:
+        - role: user
+          content: "{{ failure_summary }}"

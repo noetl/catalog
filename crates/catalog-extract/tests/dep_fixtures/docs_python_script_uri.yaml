@@ -1,0 +1,16 @@
+# Provenance: noetl/docs (local read-only clone /Volumes/X10/projects/noetl-docs) @ f179ee9,
+#   docs/reference/tools/python.md lines 57-68, copied verbatim.
+# Added: only the `workflow:` line below (the doc shows a bare step list).
+workflow:
+- step: run_external
+  tool:
+    kind: python
+    script:
+      uri: gs://my-bucket/scripts/analyze.py
+      source:
+        type: gcs
+    input:
+      dataset: "{{ workload.dataset }}"
+  next:
+    arcs:
+      - step: end

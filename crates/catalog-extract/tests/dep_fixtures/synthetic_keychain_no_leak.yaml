@@ -1,0 +1,38 @@
+# SYNTHETIC (written for roadmap PR 17; not copied from upstream).
+# Shape: noetl/server orchestrate-core/src/playbook.rs `KeychainDef {name, credential,
+# token_type, scope, provider, auth, map, …}`. Only the `credential` / `auth` aliases may
+# reach the output; every value marked SECRET-VALUE-NEVER-COPIED must not.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: keychain_no_leak
+  path: synthetic/keychain_no_leak
+keychain:
+  - name: pg_main
+    credential: pg_prod_rw
+    token_type: bearer
+    scope: global
+  - name: vendor_api
+    provider: gcp
+    auth: gcp_reader_sa
+    map:
+      api_key: "projects/999/secrets/SECRET-VALUE-NEVER-COPIED/versions/latest"
+      client_secret: "hunter2-SECRET-VALUE-NEVER-COPIED"
+  - name: inline
+    credential:
+      password: "SECRET-VALUE-NEVER-COPIED"
+  - name: templated
+    credential: "{{ workload.cred }}"
+workflow:
+  - step: q
+    tool:
+      kind: postgres
+      auth: pg_prod_rw
+      command: SELECT 1
+  - step: inline_auth
+    tool:
+      kind: http
+      url: https://api.example.com/v1/items
+      auth:
+        type: bearer
+        token: "SECRET-VALUE-NEVER-COPIED"

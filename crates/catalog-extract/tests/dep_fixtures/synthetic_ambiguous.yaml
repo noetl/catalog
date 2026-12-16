@@ -1,0 +1,41 @@
+# SYNTHETIC (written for roadmap PR 17; not copied from upstream).
+# Every input the extractor must refuse to guess about: skipped and counted as ambiguous.
+# Two steps are not candidates at all (no reference field; a logical MCP server name).
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: ambiguous
+  path: synthetic/ambiguous
+workflow:
+  - step: partial_version
+    tool: { kind: playbook, path: lib/a, version: "2.0" }
+  - step: float_version
+    tool: { kind: playbook, path: lib/b, version: 2.0 }
+  - step: v_prefixed
+    tool: { kind: playbook, path: lib/c, version: v1 }
+  - step: zero_revision
+    tool: { kind: playbook, path: lib/d, version: 0 }
+  - step: bad_digest
+    tool: { kind: playbook, path: lib/e, digest: "sha256:ab" }
+  - step: version_and_digest
+    tool:
+      kind: playbook
+      path: lib/f
+      version: 1
+      digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  - step: inline_and_field
+    tool: { kind: playbook, path: "lib/g@3", version: 4 }
+  - step: path_and_catalog_id
+    tool: { kind: playbook, path: lib/h, catalog_id: 42 }
+  - step: single_segment
+    tool: { kind: playbook, path: child }
+  - step: source_uri
+    tool: { kind: playbook, path: "gs://bucket/pb.yaml" }
+  - step: non_string_path
+    tool: { kind: playbook, path: [a, b] }
+  - step: bad_mcp_selector
+    tool: { kind: mcp, server: "mcp/x@2.0" }
+  - step: no_reference
+    tool: { kind: playbook }
+  - step: logical_mcp
+    tool: { kind: mcp, server: kubernetes }

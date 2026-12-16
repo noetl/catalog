@@ -1,0 +1,27 @@
+# SYNTHETIC (written for roadmap PR 17; not copied from upstream).
+# `{{` in each reference position -> templated: true, constraint Any, the text as written.
+# A catalog_id (templated or literal) is never mapped to a path. Evidence for the
+# templated catalog_id shape: design/unified-catalog.md §2.6 (`args.catalog_id: "{{ … }}"`);
+# the literal id is the catalog id quoted in noetl/docs tutorials/08-trip-planner-end-to-end.md.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: templated
+  path: synthetic/templated
+workflow:
+  - step: tpl_path
+    tool: { kind: playbook, path: "{{ ctx.selected_playbook }}" }
+  - step: tpl_version
+    tool: { kind: playbook, path: lib/child, version: "{{ workload.v }}" }
+  - step: tpl_digest
+    tool: { kind: playbook, path: lib/child, digest: "{{ workload.d }}" }
+  - step: tpl_args_path
+    tool: { kind: playbook, args: { path: "{{ workload.child }}" } }
+  - step: tpl_catalog_id
+    tool: { kind: playbook, catalog_id: "{{ workload.catalog_id }}" }
+  - step: tpl_args_catalog_id
+    tool: { kind: playbook, args: { catalog_id: "{{ ctx.id }}" } }
+  - step: tpl_server
+    tool: { kind: mcp, server: "{{ workload.mcp_server }}" }
+  - step: literal_catalog_id
+    tool: { kind: playbook, catalog_id: 625474366091821164 }

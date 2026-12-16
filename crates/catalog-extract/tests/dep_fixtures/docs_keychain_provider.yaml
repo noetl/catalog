@@ -1,0 +1,31 @@
+# Provenance: noetl/docs (local read-only clone /Volumes/X10/projects/noetl-docs) @ f179ee9,
+#   docs/reference/auth_and_keychain_reference.md lines 1135-1163, copied verbatim.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: openai_example
+  path: examples/openai_example
+
+workload:
+  prompt: "Translate to French: hello"
+
+keychain:
+  - name: openai_token
+    provider: gcp            # Google Secret Manager (Workload Identity)
+    scope: global
+    map:
+      api_key: "projects/123/secrets/openai-key/versions/latest"
+
+workflow:
+  - step: start
+    tool:
+      kind: http
+      method: POST
+      url: "https://api.openai.com/v1/chat/completions"
+      headers:
+        Authorization: "Bearer {{ keychain.openai_token.api_key }}"
+      json:
+        model: gpt-4
+        messages:
+          - role: user
+            content: "{{ workload.prompt }}"

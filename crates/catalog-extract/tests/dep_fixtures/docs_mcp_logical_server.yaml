@@ -1,0 +1,28 @@
+# Provenance: noetl/docs (local read-only clone /Volumes/X10/projects/noetl-docs) @ f179ee9,
+#   docs/reference/tools/mcp.md lines 32-57, copied verbatim.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: kubernetes_runtime_agent
+  path: automation/agents/kubernetes/runtime
+  agent: true
+  capabilities:
+    - kubernetes-observability
+    - mcp:kubernetes
+
+workload:
+  endpoint: "http://kubernetes-mcp-server.mcp.svc.cluster.local:8080/mcp"
+  method: tools/call
+  tool: pods_list_in_namespace
+  arguments:
+    namespace: noetl
+
+workflow:
+  - step: start
+    tool:
+      kind: mcp
+      server: kubernetes
+      endpoint: "{{ workload.endpoint }}"
+      method: "{{ workload.method }}"
+      tool: "{{ workload.tool }}"
+      arguments: "{{ workload.arguments }}"
