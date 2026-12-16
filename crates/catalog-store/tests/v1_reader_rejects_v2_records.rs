@@ -14,6 +14,14 @@
 //! `Lifecycle` op, an `EntityOp` with `actor` and an `AttributeOp` with `actor` are
 //! rejected.
 //!
+//! *Round 2 of PR 15* adds `frozen_v1_7_0` (`tests/frozen_v1_7_0/mod.rs`): frozen,
+//! verbatim copies of the **v1.7.0 (release N)** persisted record types. Every
+//! "release N reads it" proof for the rows PR 11–15 write (tag set/unset + reverse,
+//! publish and lock rows, `Resolved` edges, pointer publish rows, `sys.at_uri` rows,
+//! lineage edges) deserializes with those, never with the current types, and checks
+//! the re-encoding equals the original JSON — so an accidental new persisted field
+//! or variant fails here (test (9) shows the frozen reader rejects one).
+//!
 //! The test proves two things:
 //!
 //! 1. every record the **current** code writes with v1 shapes is still readable by
@@ -45,6 +53,34 @@ use catalog_model::{
 use catalog_store::{
     AttributeOp, AttributeOpKind, EntityOp, EntityOpKind, RelationOp, RelationOpKind,
 };
+
+/// Frozen, verbatim copies of the **v1.7.0 (release N)** persisted record types
+/// (round 2 review): the "release N reads it" proofs below deserialize with these,
+/// never with the current types, so an accidental new persisted field or variant
+/// fails here even though the current types would round-trip it.
+mod frozen_v1_7_0;
+use frozen_v1_7_0 as release_n;
+
+/// **Release N (v1.7.0) reads `bytes`**: they deserialize into the frozen v1.7.0
+/// type `T` and re-encode to the same JSON value and the same bytes, so no field
+/// was dropped, defaulted or renamed on the way.
+fn assert_release_n_reads<T>(what: &str, bytes: &str)
+where
+    T: serde::de::DeserializeOwned + serde::Serialize,
+{
+    let old: T = serde_json::from_str(bytes)
+        .unwrap_or_else(|e| panic!("v1.7.0 (release N) must read the {what} record {bytes}: {e}"));
+    let again = serde_json::to_string(&old).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&again).unwrap(),
+        serde_json::from_str::<serde_json::Value>(bytes).unwrap(),
+        "v1.7.0 must re-encode the {what} record without dropping a field"
+    );
+    assert_eq!(
+        again, bytes,
+        "v1.7.0 must re-encode the {what} record to the same bytes"
+    );
+}
 
 /// Verbatim v1.0.1 serde shapes (doc comments and impls dropped).
 mod v1 {
@@ -398,6 +434,7 @@ fn a_v1_reader_rejects_every_v2_record() {
         // The current reader reads it…
         let back: RelationOp = serde_json::from_str(&bytes).expect("current reader");
         assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::RelationOp>(what, &bytes);
         // …and v1.0.1 cannot.
         let err = serde_json::from_str::<v1::RelationOp>(&bytes)
             .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
@@ -602,6 +639,7 @@ fn a_v1_reader_rejects_every_v2_c1_and_c3_record() {
         let bytes = serde_json::to_string(&op).unwrap();
         let back: EntityOp = serde_json::from_str(&bytes).expect("current reader");
         assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::EntityOp>(&what, &bytes);
         let err = serde_json::from_str::<v1::EntityOp>(&bytes)
             .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
         println!("v1.0.1 rejects {what}: {err}");
@@ -646,6 +684,7 @@ fn a_v1_reader_rejects_every_v2_c1_and_c3_record() {
         let bytes = serde_json::to_string(&op).unwrap();
         let back: AttributeOp = serde_json::from_str(&bytes).expect("current reader");
         assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::AttributeOp>(what, &bytes);
         let err = serde_json::from_str::<v1::AttributeOp>(&bytes)
             .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
         println!("v1.0.1 rejects {what}: {err}");
@@ -696,6 +735,7 @@ fn a_v1_reader_rejects_every_row_a_publish_writes() {
         let bytes = serde_json::to_string(&op).unwrap();
         let back: EntityOp = serde_json::from_str(&bytes).expect("current reader");
         assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::EntityOp>(what, &bytes);
         let err = serde_json::from_str::<v1::EntityOp>(&bytes)
             .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
         println!("v1.0.1 rejects {what}: {err}");
@@ -707,8 +747,9 @@ fn a_v1_reader_rejects_every_row_a_publish_writes() {
 /// and the reverse tombstone, each with the envelope actor. Built with the
 /// production row builders ([`CatalogStore::tag_set_rows`] /
 /// [`CatalogStore::tag_unset_rows`]), so they are exactly what `move_tag` /
-/// `remove_tag` append. No new persisted variant or field: the **current (release N)**
-/// shapes read every one of them, and the frozen v1.0.1 shapes reject every one —
+/// `remove_tag` append. No new persisted variant or field: the **frozen v1.7.0
+/// (release N)** shapes ([`frozen_v1_7_0`]) read every one of them and re-encode it
+/// unchanged, and the frozen v1.0.1 shapes reject every one —
 /// only because of the envelope actor (the same payload without it reads in v1.0.1).
 #[test]
 fn a_v1_reader_rejects_every_row_a_tag_move_or_removal_writes() {
@@ -755,6 +796,7 @@ fn a_v1_reader_rejects_every_row_a_tag_move_or_removal_writes() {
         // The current (release N) reader reads it…
         let back: AttributeOp = serde_json::from_str(&bytes).expect("current reader");
         assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::AttributeOp>(what, &bytes);
         // …and v1.0.1 cannot,
         let err = serde_json::from_str::<v1::AttributeOp>(&bytes)
             .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
@@ -775,8 +817,9 @@ fn a_v1_reader_rejects_every_row_a_tag_move_or_removal_writes() {
 /// `Asserted(DependsOn(spec), Resolved { at, lock })` row plus its `ReverseEdge`
 /// row, all with the envelope actor. Built with the production row builders
 /// ([`CatalogStore::publish_rows`], [`CatalogStore::resolved_edge_rows`]). No new
-/// persisted variant or field: the **current (release N)** shapes read every one,
-/// and the frozen v1.0.1 shapes reject every one.
+/// persisted variant or field: the **frozen v1.7.0 (release N)** shapes
+/// ([`frozen_v1_7_0`]) read every one and re-encode it unchanged, and the frozen
+/// v1.0.1 shapes reject every one.
 #[test]
 fn a_v1_reader_rejects_every_row_a_lock_record_writes() {
     use catalog_model::lifecycle::MEDIA_TYPE_LOCK;
@@ -840,6 +883,7 @@ fn a_v1_reader_rejects_every_row_a_lock_record_writes() {
         let bytes = serde_json::to_string(&op).unwrap();
         let back: EntityOp = serde_json::from_str(&bytes).expect("current reader");
         assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::EntityOp>(what, &bytes);
         let err = serde_json::from_str::<v1::EntityOp>(&bytes)
             .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
         println!("v1.0.1 rejects {what}: {err}");
@@ -874,8 +918,231 @@ fn a_v1_reader_rejects_every_row_a_lock_record_writes() {
         let bytes = serde_json::to_string(&op).unwrap();
         let back: RelationOp = serde_json::from_str(&bytes).expect("current reader");
         assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::RelationOp>(what, &bytes);
         let err = serde_json::from_str::<v1::RelationOp>(&bytes)
             .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
         println!("v1.0.1 rejects {what}: {err}");
+    }
+}
+
+/// (8) PR 15: the rows a pointer registration and an observed lineage record write.
+/// The pointer entity is the publish rows of a `dataset` (forward `Registered` with
+/// `meta` = pointer+json / the content digest, its type-index row and its
+/// `\u{1}digest` row); the URI index is a c3 `Set(sys.at_uri.<hash> =
+/// Ref(pinned))` plus its reverse row; a lineage edge is a c2
+/// `Asserted(Produces | Consumes, Observed { execution_id })` plus its `ReverseEdge`
+/// row — all with the envelope actor. Built with the production row builders
+/// ([`CatalogStore::publish_rows`], [`CatalogStore::pointer_uri_rows`],
+/// [`CatalogStore::lineage_edge_rows`]). No new persisted variant or field: the
+/// **frozen v1.7.0 (release N)** shapes ([`frozen_v1_7_0`]) read every one and
+/// re-encode it unchanged, and the frozen v1.0.1 shapes reject every one. No `sys.schema.digest` row exists to check (PR 15 writes
+/// none).
+#[test]
+fn a_v1_reader_rejects_every_row_a_pointer_registration_or_lineage_record_writes() {
+    use catalog_model::lifecycle::MEDIA_TYPE_POINTER;
+    use catalog_model::{DatasetPointer, Locator};
+    use catalog_store::datasets::{digest_key, edge_to_key, reverse_key, type_key};
+    use catalog_store::CatalogStore;
+
+    let locator = Locator::parse("s3://bucket/sales/2026").unwrap();
+    let uri_hash = locator.uri_hash();
+    let content = DatasetPointer::new(locator).to_canonical_json().unwrap();
+    let digest = Digest::sha256(content.as_bytes());
+    assert_eq!(catalog_model::canonical_digest(&content).unwrap(), digest);
+    let entity = Entity {
+        resource_type: "dataset".into(),
+        path: "a/datasets/sales".into(),
+        version: 1,
+        entity_id: 5,
+        content_sha256: digest.hex().to_string(),
+        content: Some(content),
+        archived_at: None,
+        meta: Some(VersionMeta::new(digest.clone(), MEDIA_TYPE_POINTER)),
+    };
+    let c1 = CatalogStore::publish_rows(entity, "token:publish");
+    assert_eq!(c1.len(), 3, "no semver: forward, type-index, digest");
+    let index_of = |o: &EntityOp| match &o.op {
+        EntityOpKind::TypeIndex { index, .. } => index.clone(),
+        other => panic!("not an index row: {other:?}"),
+    };
+    assert_eq!(index_of(&c1[1]), type_key("dataset"));
+    assert_eq!(index_of(&c1[2]), digest_key(&digest));
+    for (what, op) in [
+        "pointer forward row",
+        "pointer type-index row",
+        "pointer digest row",
+    ]
+    .into_iter()
+    .zip(c1)
+    {
+        assert_eq!(op.actor.as_deref(), Some("token:publish"), "{what}");
+        assert!(op.is_v2(), "{what} must classify as v2");
+        let bytes = serde_json::to_string(&op).unwrap();
+        let back: EntityOp = serde_json::from_str(&bytes).expect("current reader");
+        assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::EntityOp>(what, &bytes);
+        let err = serde_json::from_str::<v1::EntityOp>(&bytes)
+            .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+        println!("v1.0.1 rejects {what}: {err}");
+    }
+
+    let name = format!("sys.at_uri.{uri_hash}");
+    let [set, live] =
+        CatalogStore::pointer_uri_rows("dataset", "a/datasets/sales", &uri_hash, 1, 5, "token:t");
+    assert_eq!(
+        set.op,
+        AttributeOpKind::Set(Box::new(Attribute::new(
+            5,
+            name.clone(),
+            AttributeValue::Ref(EntityRef::pinned("dataset", "a/datasets/sales", 1)),
+        )))
+    );
+    assert_eq!(
+        live.op,
+        AttributeOpKind::Reverse {
+            index: reverse_key(&name),
+            path: "a/datasets/sales".into(),
+            live: true,
+        }
+    );
+    for (what, op) in [("uri index Set row", set), ("uri index reverse row", live)] {
+        assert_eq!(op.actor.as_deref(), Some("token:t"), "{what}");
+        assert!(op.is_v2(), "{what} must classify as v2");
+        let bytes = serde_json::to_string(&op).unwrap();
+        let back: AttributeOp = serde_json::from_str(&bytes).expect("current reader");
+        assert_eq!(back, op, "{what} must round-trip under the current reader");
+        assert_release_n_reads::<release_n::AttributeOp>(what, &bytes);
+        let err = serde_json::from_str::<v1::AttributeOp>(&bytes)
+            .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+        println!("v1.0.1 rejects {what}: {err}");
+        // …only because of the envelope: the same payload without it is v1-shaped.
+        let mut bare = op.clone();
+        bare.actor = None;
+        let bytes = serde_json::to_string(&bare).unwrap();
+        let old: v1::AttributeOp = serde_json::from_str(&bytes)
+            .unwrap_or_else(|e| panic!("v1.0.1 reads the bare {what} payload {bytes}: {e}"));
+        assert_eq!(serde_json::to_string(&old).unwrap(), bytes, "same bytes");
+    }
+
+    for (kind, label) in [
+        (RelationKind::Produces, "produces"),
+        (RelationKind::Consumes, "consumes"),
+    ] {
+        let edge = Relation::new(
+            EntityRef::pinned("playbook", "a/etl", 3),
+            EntityRef::pinned("dataset", "a/datasets/sales", 1),
+            kind,
+            Provenance::Observed { execution_id: 42 },
+        );
+        let [forward, reverse] = CatalogStore::lineage_edge_rows(edge.clone(), "token:worker");
+        assert_eq!(forward.op, RelationOpKind::Asserted(Box::new(edge)));
+        assert_eq!(
+            reverse.op,
+            RelationOpKind::ReverseEdge {
+                index: edge_to_key("a/datasets/sales"),
+                from_path: "a/etl".into(),
+                kind: label.into(),
+                live: true,
+            }
+        );
+        for (what, op) in [
+            (format!("{label} edge forward row"), forward),
+            (format!("{label} edge reverse row"), reverse),
+        ] {
+            assert_eq!(op.actor.as_deref(), Some("token:worker"), "{what}");
+            assert!(op.is_v2(), "{what} must classify as v2");
+            let bytes = serde_json::to_string(&op).unwrap();
+            let back: RelationOp = serde_json::from_str(&bytes).expect("current reader");
+            assert_eq!(back, op, "{what} must round-trip under the current reader");
+            assert_release_n_reads::<release_n::RelationOp>(&what, &bytes);
+            let err = serde_json::from_str::<v1::RelationOp>(&bytes)
+                .expect_err(&format!("v1.0.1 must REJECT a {what} record: {bytes}"));
+            println!("v1.0.1 rejects {what}: {err}");
+        }
+    }
+}
+
+/// (9) Round 2: the frozen v1.7.0 reader is **strict**, so (5)–(8) would catch an
+/// accidental persisted change: a production row with one extra field, at the
+/// envelope or inside the payload (`Entity`, `VersionMeta`, `Relation`,
+/// `Attribute`), or with a variant v1.7.0 does not know, is REJECTED by the frozen
+/// types, while the unmodified row reads.
+#[test]
+fn the_frozen_release_n_reader_rejects_a_new_field_or_variant() {
+    use catalog_model::lifecycle::MEDIA_TYPE_POINTER;
+    use catalog_store::CatalogStore;
+    use serde_json::Value;
+
+    fn mutate(bytes: &str, at: &[&str], f: impl FnOnce(&mut Value)) -> String {
+        let mut v: Value = serde_json::from_str(bytes).unwrap();
+        let mut slot = &mut v;
+        for k in at {
+            slot = slot
+                .get_mut(*k)
+                .unwrap_or_else(|| panic!("no {k} in {bytes}"));
+        }
+        f(slot);
+        serde_json::to_string(&v).unwrap()
+    }
+    fn extra(v: &mut Value) {
+        v.as_object_mut()
+            .unwrap()
+            .insert("schema_digest".into(), Value::from("x"));
+    }
+
+    let content = r#"{"locator":"s3://b/k"}"#;
+    let digest = Digest::sha256(content.as_bytes());
+    let entity = Entity {
+        resource_type: "dataset".into(),
+        path: "a/datasets/x".into(),
+        version: 1,
+        entity_id: 5,
+        content_sha256: digest.hex().to_string(),
+        content: Some(content.into()),
+        archived_at: None,
+        meta: Some(VersionMeta::new(digest, MEDIA_TYPE_POINTER)),
+    };
+    let c1 = serde_json::to_string(&CatalogStore::publish_rows(entity, "token:t")[0]).unwrap();
+    assert_release_n_reads::<release_n::EntityOp>("pointer forward row", &c1);
+    for at in [&[][..], &["op"][..], &["op", "meta"][..]] {
+        let bad = mutate(&c1, at, extra);
+        serde_json::from_str::<release_n::EntityOp>(&bad).expect_err(&format!(
+            "v1.7.0 must reject an extra field at {at:?}: {bad}"
+        ));
+    }
+
+    let [c3, _] =
+        CatalogStore::pointer_uri_rows("dataset", "a/datasets/x", &"a".repeat(64), 1, 5, "t");
+    let c3 = serde_json::to_string(&c3).unwrap();
+    assert_release_n_reads::<release_n::AttributeOp>("uri index Set row", &c3);
+    for at in [&[][..], &["op"][..], &["op", "value", "value"][..]] {
+        let bad = mutate(&c3, at, extra);
+        serde_json::from_str::<release_n::AttributeOp>(&bad).expect_err(&format!(
+            "v1.7.0 must reject an extra field at {at:?}: {bad}"
+        ));
+    }
+
+    let edge = Relation::new(
+        EntityRef::pinned("playbook", "a/etl", 1),
+        EntityRef::pinned("dataset", "a/datasets/x", 1),
+        RelationKind::Produces,
+        Provenance::Observed { execution_id: 1 },
+    );
+    let [c2, _] = CatalogStore::lineage_edge_rows(edge, "t");
+    let c2 = serde_json::to_string(&c2).unwrap();
+    assert_release_n_reads::<release_n::RelationOp>("produces edge forward row", &c2);
+    for at in [&[][..], &["op"][..], &["op", "to_entity"][..]] {
+        let bad = mutate(&c2, at, extra);
+        serde_json::from_str::<release_n::RelationOp>(&bad).expect_err(&format!(
+            "v1.7.0 must reject an extra field at {at:?}: {bad}"
+        ));
+    }
+    for (at, field, value) in [
+        (&["op"][..], "kind", "derived_by"),
+        (&["op", "discovered_by"][..], "by", "inferred"),
+    ] {
+        let bad = mutate(&c2, at, |v| v[field] = Value::from(value));
+        serde_json::from_str::<release_n::RelationOp>(&bad)
+            .expect_err(&format!("v1.7.0 must reject an unknown variant: {bad}"));
     }
 }

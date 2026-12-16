@@ -82,8 +82,11 @@
 //! [`pointer`] holds [`DatasetPointer`] and its parts, the checked [`Locator`]
 //! (scheme allowlist, normalization, SSRF-style host rules), [`CredentialRef`] /
 //! [`SecretRef`] and [`refuse_inline_credentials`] (§2.7, ADR-1, §6). Pure: nothing
-//! dereferences a locator or resolves a credential, and nothing is stored yet
-//! (PR 15).
+//! dereferences a locator or resolves a credential. The store registers pointers,
+//! indexes them by URI (`sys.at_uri.*`) and records observed lineage
+//! (`CatalogStore::register_pointer`, `record_observed_lineage`, PR 15); [`lineage`]
+//! holds that PR's non-persisted DTOs ([`PointerRegistered`], [`PointersAtUri`],
+//! [`LineageRecorded`], [`LineageEdges`]) and pure helpers.
 
 #![forbid(unsafe_code)]
 
@@ -97,6 +100,7 @@ pub mod deps;
 pub mod graph;
 pub mod ids;
 pub mod lifecycle;
+pub mod lineage;
 pub mod noetl_types;
 pub mod ops;
 pub mod pointer;
@@ -123,6 +127,9 @@ pub use ids::{
     Revision, SourceRef, VersionSelector,
 };
 pub use lifecycle::{Lifecycle, LifecycleError, VersionMeta};
+pub use lineage::{
+    LineageEdge, LineageEdges, LineageRecorded, PointerAtUri, PointerRegistered, PointersAtUri,
+};
 pub use noetl_types::{is_known_noetl_type, noetl_resource_types, noetl_type_description};
 pub use pointer::{
     refuse_inline_credentials, CredentialRef, DatasetPointer, Freshness, InlineCredential, Locator,

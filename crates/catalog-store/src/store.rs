@@ -9,6 +9,7 @@ use crate::datasets::{
 };
 use crate::fold_latest_by;
 use catalog_model::ids::{is_valid_tag_name, validate_tag_name};
+use catalog_model::lineage::uri_hash_of_attribute_name;
 use catalog_model::revision::digest_of;
 use catalog_model::tag::{is_reserved_attribute_name, tag_attribute_name, tag_of_attribute_name};
 use catalog_model::{
@@ -200,16 +201,32 @@ pub struct CatalogStore {
     /// source path with a forward `Asserted` `depends_on` / `invokes` row naming it in
     /// the c2 log, up to `watermark`. Empty at open; filled by the first `rdeps` after
     /// open (one c2 scan in bounded batches), then incrementally. Nothing persisted.
+    /// PR 15: the same pass keeps the observed-lineage index
+    /// (`pointers::LineageIndex`) for `record_observed_lineage` and the lineage reads.
     edge_scan: Mutex<graph::EdgeScan>,
 }
 
-/// See [`CatalogStore::tag_scan`].
+/// See [`CatalogStore::tag_scan`]. PR 15 generalises it: the same c3 pass also
+/// indexes the actor-carrying forward `sys.at_uri.<hash>` rows (the candidates of
+/// [`CatalogStore::pointers_at_uri`]), so one watermark serves both reads.
 #[derive(Debug, Default)]
 struct TagScan {
     /// The c3 `op_seq` through which the log has been scanned.
     watermark: u64,
     /// tag → paths with at least one actor-carrying forward row for it.
     candidates: BTreeMap<String, BTreeSet<String>>,
+    /// uri hash → paths with at least one actor-carrying forward
+    /// `sys.at_uri.<hash>` row (PR 15).
+    at_uri: BTreeMap<String, BTreeSet<String>>,
+    /// `(uri hash, path)` → `live` of the LATEST **actor-carrying** reverse row
+    /// `\u{1}attr/sys.at_uri.<hash>` → `path` (PR 15, round 2): the self-heal
+    /// decision of a `register_pointer` replay, answered in O(log n) instead of
+    /// re-reading every reverse row under the hash (all paths at that URI) on each
+    /// replay. Actor-less (forgeable) reverse rows are ignored, as before. All rows
+    /// of one reverse key live in one shard and shards are read in `op_seq` order,
+    /// so per-key order is the log order; this store's own appends are folded in by
+    /// the next refresh (the watermark).
+    at_uri_reverse: BTreeMap<(String, String), bool>,
 }
 
 /// tag → (current revision or `None` when removed, the `op_seq` of the deciding
@@ -230,6 +247,9 @@ type Result<T> = std::result::Result<T, CatalogError>;
 // PR 14: dependency graph queries and lock recording. A child module so it can use
 // the private append points (and their gates) and folds of this one.
 mod graph;
+// PR 15: pointer registration, the `sys.at_uri.*` URI index and observed lineage. A
+// child module for the same reason.
+mod pointers;
 
 /// Convert EHDB's error into the catalog's, **variant for variant**.
 ///
@@ -314,16 +334,18 @@ fn check_semver_reference(path: &str, v: &semver::Version) -> std::result::Resul
 /// (`set_attribute`, `unset_attribute`, `unset_localized_attribute`, and the v1 HTTP
 /// attribute routes that call them) naming a `sys.*` attribute is refused with
 /// `invalid identifier:` (HTTP 400) **whatever the v2 gate says**, before anything is
-/// appended. Those names are written only by typed store operations (a tag by
-/// [`CatalogStore::move_tag`] / [`CatalogStore::remove_tag`]), so a generic write can
-/// neither forge nor erase one. v1 **reads** are unchanged: they keep showing every
+/// appended. Those names are written only by typed store operations — a tag
+/// (`sys.tag.*`) by [`CatalogStore::move_tag`] / [`CatalogStore::remove_tag`]
+/// (PR 13), a URI-index row (`sys.at_uri.*`) by [`CatalogStore::register_pointer`]
+/// (PR 15) — so a generic write can neither forge nor erase one. v1 **reads** are unchanged: they keep showing every
 /// `sys.*` row.
 fn refuse_reserved_attribute_name(name: &str, what: &str) -> Result<()> {
     if is_reserved_attribute_name(name) {
         return Err(CatalogError::InvalidIdentifier(format!(
             "attribute {name:?} is in the reserved `sys.` namespace (design/unified-catalog.md \
-             §2.1): it is written only by typed store operations (a tag by move_tag / \
-             remove_tag), never by a generic {what}"
+             §2.1): it is written only by typed store operations (a sys.tag.* tag by \
+             move_tag / remove_tag, a sys.at_uri.* URI-index row by register_pointer), \
+             never by a generic {what}"
         )));
     }
     Ok(())
@@ -428,6 +450,16 @@ fn holds_content(e: &Entity, digest: &Digest, sha: &str) -> bool {
             None => e.content_sha256 == sha,
         },
     }
+}
+
+/// Whether a publish/import may write a pointer type (`dataset` / `artifact` /
+/// `model`). Only `register_pointer` passes [`PointerTypes::Allowed`]: the public
+/// `publish` / `import` refuse them (PR 15, D3), so every v2 pointer revision gets
+/// the path mapping and the URI index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerTypes {
+    Refused,
+    Allowed,
 }
 
 /// What the publish/import decision concluded, before any append.
@@ -1119,6 +1151,15 @@ impl CatalogStore {
     ///
     /// 1. **The v2 gate.** With v2 writes off: `invalid identifier: v2 write refused:
     ///    a publish …` (HTTP 400 class, as PR 6 / PR 11), whatever else is wrong.
+    ///    * **Then: not a pointer type** (PR 15, D3 as settled in round 3): a
+    ///      `resource_type` of `dataset`, `artifact` or `model` is refused outright
+    ///      with `invalid identifier: … pointer revisions are written only through
+    ///      register_pointer`, before the content is parsed, canonicalized or hashed
+    ///      (a string compare), so every v2 pointer revision gets the
+    ///      `<ns>/<segment>/<name>` path mapping and its `sys.at_uri.*` URI index
+    ///      (and so `pointers_at_uri` is the full set). The same applies to
+    ///      [`Self::import`]. A v1 `register` of these types is unchanged (pointer
+    ///      reads ignore it: no envelope actor).
     /// 2. **Inputs** (`invalid identifier:`): `path` is a canonical
     ///    [`CatalogPath`] (so it has no control character and can never be, or be
     ///    confused with, a `\u{1}` synthetic key or the `\u{1f}` semver separator);
@@ -1201,7 +1242,7 @@ impl CatalogStore {
     /// writes no c2/c3 rows), the secret-material scan (PR 20), refusing the
     /// reserved `system` namespace (PR 20), and HTTP routes (PR 20).
     pub fn publish(&mut self, req: PublishRequest) -> Result<Published> {
-        self.publish_or_import(req, None)
+        self.publish_or_import(req, None, PointerTypes::Refused)
     }
 
     /// **Import one version at a caller-supplied revision** — the internal-scope
@@ -1255,10 +1296,15 @@ impl CatalogStore {
     /// reader must accept it before PR 20/22 write it). The store does not require
     /// any particular `source` on import.
     pub fn import(&mut self, req: PublishRequest, revision: u32) -> Result<Published> {
-        self.publish_or_import(req, Some(revision))
+        self.publish_or_import(req, Some(revision), PointerTypes::Refused)
     }
 
-    fn publish_or_import(&mut self, req: PublishRequest, import: Option<u32>) -> Result<Published> {
+    fn publish_or_import(
+        &mut self,
+        req: PublishRequest,
+        import: Option<u32>,
+        pointer_types: PointerTypes,
+    ) -> Result<Published> {
         let what = if import.is_some() {
             "an import"
         } else {
@@ -1269,6 +1315,12 @@ impl CatalogStore {
             return Err(v2_write_refused(&format!(
                 "{what} (a registration carrying `Entity.meta` and an envelope `actor`)"
             )));
+        }
+        // 1b. PR 15 (D3): a public publish/import of a pointer type is refused
+        // before anything parses the content; only `register_pointer` (which writes
+        // the path mapping and the URI index) writes pointer revisions.
+        if pointer_types == PointerTypes::Refused {
+            pointers::refuse_pointer_publish(&req, what)?;
         }
         // 2. Inputs.
         let (actor, digest, sha) = Self::validate_publish(&req, what)?;
@@ -2104,6 +2156,14 @@ impl CatalogStore {
     /// Bring the in-memory [`TagScan`] up to date with the c3 log and return the
     /// paths with an actor-carrying forward row for `tag`.
     fn tag_scan_candidates(&self, tag: &str) -> Result<BTreeSet<String>> {
+        let scan = self.attribute_scan_refreshed()?;
+        Ok(scan.candidates.get(tag).cloned().unwrap_or_default())
+    }
+
+    /// Bring the in-memory [`TagScan`] up to date with the c3 log and return it,
+    /// locked: one bounded-batch pass from the watermark fills both the tag and
+    /// the URI-index candidates (PR 15).
+    fn attribute_scan_refreshed(&self) -> Result<std::sync::MutexGuard<'_, TagScan>> {
         let mut scan = self
             .tag_scan
             .lock()
@@ -2127,11 +2187,25 @@ impl CatalogStore {
                     let name = match &op.op {
                         AttributeOpKind::Set(a) => a.name.as_str(),
                         AttributeOpKind::Unset { name, .. } => name.as_str(),
-                        AttributeOpKind::Reverse { .. } => continue,
+                        AttributeOpKind::Reverse { index, path, live } => {
+                            if let Some(h) = index
+                                .strip_prefix(crate::datasets::REVERSE_KEY_PREFIX)
+                                .and_then(uri_hash_of_attribute_name)
+                            {
+                                scan.at_uri_reverse
+                                    .insert((h.to_string(), path.clone()), *live);
+                            }
+                            continue;
+                        }
                     };
                     if let Some(t) = tag_of_attribute_name(name) {
                         scan.candidates
                             .entry(t.to_string())
+                            .or_default()
+                            .insert(op.path.clone());
+                    } else if let Some(h) = uri_hash_of_attribute_name(name) {
+                        scan.at_uri
+                            .entry(h.to_string())
                             .or_default()
                             .insert(op.path.clone());
                     }
@@ -2142,7 +2216,7 @@ impl CatalogStore {
             }
         }
         scan.watermark = scanned_to;
-        Ok(scan.candidates.get(tag).cloned().unwrap_or_default())
+        Ok(scan)
     }
 
     /// **The history of one tag on one path** (§3.2: "history = the c3 log itself";
@@ -2383,8 +2457,10 @@ impl CatalogStore {
     ///
     /// ⚠ **The reserved `sys.` namespace (§2.1, PR 13):** a `sys.*` name is refused
     /// with `invalid identifier:` whatever the v2 gate says, and nothing is appended
-    /// (see [`refuse_reserved_attribute_name`]). Tags are written by
-    /// [`Self::move_tag`] only.
+    /// (see [`refuse_reserved_attribute_name`]). `sys.*` rows are written only by
+    /// the typed writers: tags (`sys.tag.*`) by [`Self::move_tag`] /
+    /// [`Self::remove_tag`], URI-index rows (`sys.at_uri.*`) by
+    /// [`Self::register_pointer`] (PR 15).
     pub fn set_attribute(&mut self, path: &str, attr: Attribute) -> Result<u64> {
         assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
         refuse_reserved_attribute_name(&attr.name, "attribute write")?;
@@ -2456,7 +2532,9 @@ impl CatalogStore {
     /// never self-corrects.
     ///
     /// ⚠ A `sys.*` name is refused (§2.1, PR 13), as on [`Self::set_attribute`]: a tag
-    /// is removed by [`Self::remove_tag`] only.
+    /// is removed by [`Self::remove_tag`] only, and a URI-index row
+    /// (`sys.at_uri.*`, written by [`Self::register_pointer`]) is never removed (PR 15,
+    /// append-only).
     pub fn unset_attribute(&mut self, path: &str, name: &str) -> Result<u64> {
         assert_forward_path_is_not_a_reverse_key(path).map_err(CatalogError::InvalidIdentifier)?;
         refuse_reserved_attribute_name(name, "attribute removal")?;
@@ -2771,7 +2849,7 @@ impl CatalogStore {
         // ⚠ §2.1 (PR 13): an extracted attribute in the reserved `sys.` namespace is
         // DROPPED, not written and not counted — extraction never gates a
         // registration, and a document must not be able to forge a store-owned row
-        // (a `sys.tag.*` tag above all). Today's extractor emits no `sys.*` name; the
+        // (a `sys.tag.*` tag or a `sys.at_uri.*` URI-index row). Today's extractor emits no `sys.*` name; the
         // filter is unit-tested directly (`drop_reserved_extracted_attributes`).
         let attrs = drop_reserved_extracted_attributes(
             catalog_extract::find_attributes(source, entity_id).unwrap_or_default(),

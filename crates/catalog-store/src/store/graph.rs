@@ -68,7 +68,10 @@ use catalog_model::{
     UnresolvedDep, UnresolvedReason, VersionMeta,
 };
 
-use super::{from_ehdb, v2_write_refused, validate_actor, CatalogStore, Result, REPAIR_SCAN_BATCH};
+use super::{
+    from_ehdb, v2_write_refused, validate_actor, CatalogStore, PointerTypes, Result,
+    REPAIR_SCAN_BATCH,
+};
 use crate::datasets::{edge_to_key, RelationOp, RelationOpKind};
 
 const DEPENDS_ON: &str = "depends_on";
@@ -218,7 +221,7 @@ pub(super) fn trusted_resolved_identities(
 
 /// The reverse rows under one `\u{1}to/<path>` key, folded per `(from, kind)`:
 /// `(latest live?, latest actor-carrying live?)`.
-type ReverseState = BTreeMap<(String, String), (Option<bool>, Option<bool>)>;
+pub(super) type ReverseState = BTreeMap<(String, String), (Option<bool>, Option<bool>)>;
 
 /// What a declared `depends_on` edge's target is (D4): `to_entity.path` read as a
 /// template (`templated`), a `noetl://` peer reference, or a canonical path.
@@ -321,7 +324,18 @@ impl CatalogStore {
     /// error, never "nothing catalogued").
     fn path_snapshot(&self, path: &str) -> Result<PathSnapshot> {
         let views = self.revisions(path)?;
-        let ops = self.forward_relation_ops(path)?;
+        // PR 15: only graph rows (`depends_on` / `invokes` assertions and their
+        // retractions) are kept, BEFORE the clone and the folds, so observed
+        // lineage rows (`produces` / `consumes`, one per recorded execution, under
+        // the playbook's path) are never cloned or folded here. Every snapshot
+        // consumer reads graph kinds only ([`kind_label`]), so the answer is
+        // unchanged. ⚠ The indexed c2 read itself still returns them (design §3.3
+        // Cost, As built PR 15).
+        let ops: Vec<RelationOp> = self
+            .forward_relation_ops(path)?
+            .into_iter()
+            .filter(is_graph_op)
+            .collect();
         let trusted = trusted_resolved_identities(path, ops.clone());
         let edges = fold_revision_edges(path, ops);
         let canonical = CatalogPath::parse(path).ok();
@@ -399,7 +413,7 @@ impl CatalogStore {
     }
 
     /// `from_path`'s forward c2 rows (reverse rows dropped): one indexed read.
-    fn forward_relation_ops(&self, from_path: &str) -> Result<Vec<RelationOp>> {
+    pub(super) fn forward_relation_ops(&self, from_path: &str) -> Result<Vec<RelationOp>> {
         Ok(self
             .relations
             .read_index_after(from_path, 0)
@@ -433,7 +447,7 @@ impl CatalogStore {
     }
 
     /// The [`ReverseState`] of `to`: one indexed c2 read of its reverse key.
-    fn reverse_state(&self, to: &str) -> Result<ReverseState> {
+    pub(super) fn reverse_state(&self, to: &str) -> Result<ReverseState> {
         let mut state = ReverseState::new();
         for o in self
             .relations
@@ -461,7 +475,7 @@ impl CatalogStore {
 /// Whether a [`ReverseState`] shows `(from, kind)` as it should after a `Resolved`
 /// edge: the latest reverse row is live **and** the latest actor-carrying one is
 /// live (so the edge's own reverse row was written).
-fn reverse_healthy(state: &ReverseState, from: &str, kind: &str) -> bool {
+pub(super) fn reverse_healthy(state: &ReverseState, from: &str, kind: &str) -> bool {
     state.get(&(from.to_string(), kind.to_string())) == Some(&(Some(true), Some(true)))
 }
 
@@ -556,6 +570,18 @@ impl CandidateSource for StoreCandidates<'_> {
 pub(super) struct EdgeScan {
     watermark: u64,
     by_target: BTreeMap<String, BTreeSet<String>>,
+    /// PR 15: the observed-lineage index (trusted identities with retractions
+    /// applied, target → sources, lineage reverse-row state), filled by the same
+    /// watermarked pass. Kept apart from `by_target`, which `rdeps` walks: lineage
+    /// never enters the dependency graph (D6).
+    pub(super) lineage: super::pointers::LineageIndex,
+}
+
+#[cfg(test)]
+impl EdgeScan {
+    pub(super) fn watermark(&self) -> u64 {
+        self.watermark
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -787,6 +813,19 @@ fn check_depth(depth: Option<u32>, what: &str) -> Result<u32> {
         )));
     }
     Ok(d)
+}
+
+/// Whether a forward c2 op can affect the dependency graph: an `Asserted`
+/// `depends_on` / `invokes` row or a `Retracted` row of one of those kinds. A
+/// retraction of another kind removes only that kind's fold keys, so dropping it
+/// with its assertions leaves the graph folds unchanged (PR 15: lineage rows are
+/// skipped before they are cloned).
+fn is_graph_op(op: &RelationOp) -> bool {
+    match &op.op {
+        RelationOpKind::Asserted(r) => kind_label(r).is_some(),
+        RelationOpKind::Retracted { kind, .. } => kind == DEPENDS_ON || kind == INVOKES,
+        RelationOpKind::ReverseEdge { .. } => false,
+    }
 }
 
 fn kind_label(rel: &Relation) -> Option<&'static str> {
@@ -1114,6 +1153,7 @@ impl CatalogStore {
                 actor: actor.clone(),
             },
             None,
+            PointerTypes::Refused,
         )?;
 
         // 7. The Resolved edges, each forward then reverse.
@@ -1954,9 +1994,12 @@ impl CatalogStore {
     }
 
     /// Bring [`EdgeScan`] (target path → the source paths of forward `depends_on` /
-    /// `invokes` rows naming it) up to date with the c2 log and return it, locked.
-    /// Called once per `rdeps`; the caller holds the guard for the walk.
-    fn edge_scan_refreshed(&self) -> Result<MutexGuard<'_, EdgeScan>> {
+    /// `invokes` rows naming it, and the PR 15 lineage index) up to date with the
+    /// c2 log and return it, locked: the first call after open scans c2 once in
+    /// bounded batches, every later one reads only the ops after the watermark
+    /// (one tail read per shard). Called once per `rdeps` (the caller holds the
+    /// guard for the walk) and once per lineage write or read.
+    pub(super) fn edge_scan_refreshed(&self) -> Result<MutexGuard<'_, EdgeScan>> {
         let mut scan = self
             .edge_scan
             .lock()
@@ -1982,6 +2025,7 @@ impl CatalogStore {
                                 .insert(op.from_path.clone());
                         }
                     }
+                    scan.lineage.apply(&op);
                 }
                 if !full {
                     break;
@@ -2057,6 +2101,72 @@ mod tests {
         s.relations.read_partition_after(0, 0).expect("scan")
     }
 
+    /// **Round 2 (PR 15): `path_snapshot` drops lineage rows before cloning.** A
+    /// playbook with many recorded executions (`produces` / `consumes` rows under
+    /// its path, plus a retraction of one) has a snapshot whose folds equal the
+    /// folds of its graph rows alone, contain no lineage kind, and are identical to
+    /// the snapshot before any lineage was written; [`is_graph_op`] keeps exactly
+    /// `depends_on` / `invokes` assertions and retractions.
+    #[test]
+    fn the_path_snapshot_skips_lineage_rows_and_keeps_the_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open(dir.path());
+        seed(&mut s);
+        s.assert_relation(Relation::new(
+            EntityRef::pinned("playbook", "ns/app", 1),
+            EntityRef::latest("playbook", "ns/other"),
+            RelationKind::Invokes,
+            Provenance::Declared,
+        ))
+        .unwrap();
+        let before = s.path_snapshot("ns/app").unwrap();
+        s.register_pointer(
+            "dataset",
+            "ns/datasets/out",
+            &catalog_model::DatasetPointer::new(
+                catalog_model::Locator::parse("s3://bkt/out").unwrap(),
+            ),
+            ACTOR,
+        )
+        .unwrap();
+        for exec in 1..=40 {
+            for kind in [RelationKind::Produces, RelationKind::Consumes] {
+                s.record_observed_lineage(exec, ("ns/app", 1), ("ns/datasets/out", 1), kind, ACTOR)
+                    .unwrap();
+            }
+        }
+        s.retract_relation(
+            "ns/app",
+            EntityRef::pinned("dataset", "ns/datasets/out", 1),
+            "consumes",
+        )
+        .unwrap();
+        let all = s.forward_relation_ops("ns/app").unwrap();
+        let graph: Vec<RelationOp> = all.iter().filter(|o| is_graph_op(o)).cloned().collect();
+        assert!(
+            all.len() >= graph.len() + 81,
+            "{} vs {}",
+            all.len(),
+            graph.len()
+        );
+        assert!(graph.iter().all(|o| match &o.op {
+            RelationOpKind::Asserted(r) => kind_label(r).is_some(),
+            RelationOpKind::Retracted { kind, .. } => kind == DEPENDS_ON || kind == INVOKES,
+            RelationOpKind::ReverseEdge { .. } => false,
+        }));
+        let after = s.path_snapshot("ns/app").unwrap();
+        assert_eq!(after.edges, fold_revision_edges("ns/app", graph.clone()));
+        assert_eq!(after.trusted, trusted_resolved_identities("ns/app", graph));
+        assert_eq!(after.edges, before.edges);
+        assert_eq!(after.trusted, before.trusted);
+        assert!(after
+            .edges
+            .values()
+            .flatten()
+            .all(|e| kind_label(&e.rel).is_some()));
+        assert_eq!(after.candidates.len(), before.candidates.len());
+    }
+
     /// **Crash after the lock entity, before (most of) its edges**: the lock is
     /// published and only the first edge's forward row is written (its reverse row
     /// lost). The replay deduplicates the lock, appends the missing edges and
@@ -2091,6 +2201,7 @@ mod tests {
                     actor: ACTOR.into(),
                 },
                 None,
+                PointerTypes::Refused,
             )
             .unwrap();
         let [forward, _lost] = CatalogStore::resolved_edge_rows(edges[0].clone(), ACTOR);
