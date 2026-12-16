@@ -22,9 +22,10 @@
 //! decision tracked in design §2.7's PR 7 notes.
 //!
 //! Pure and in-memory: nothing here dereferences a locator, resolves a
-//! credential or writes to the store. Pointer registration, `sys.at_uri.*` and
-//! lineage edges are PR 15; the store-side content cap is PR 15; the publish-time
-//! secret-material scan is PR 20.
+//! credential or writes to the store. Pointer registration, `sys.at_uri.*`,
+//! lineage edges and the store-side content cap are the store's
+//! (`catalog_store::CatalogStore::register_pointer`, PR 15; DTOs in
+//! [`crate::lineage`]); the publish-time secret-material scan is PR 20.
 //!
 //! **Errors never echo the input**: each says which rule tripped, because the
 //! refused input may be the credential itself.

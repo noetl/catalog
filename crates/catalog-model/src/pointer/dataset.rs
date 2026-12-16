@@ -12,7 +12,8 @@ use crate::lifecycle::is_valid_media_type;
 use crate::typed::ModelError;
 
 /// ADR-1: pointer content is capped at 64 KiB. Checked here on the canonical
-/// JSON; the **store** enforces it on write in PR 15.
+/// JSON; the **store** enforces it on write since PR 15 (`register_pointer`, the
+/// only v2 write path of a pointer type).
 pub const MAX_POINTER_CONTENT_BYTES: usize = 64 * 1024;
 
 /// Longest `version_id` (S3 version ids are ~32–64 bytes, GCS generations and
@@ -175,10 +176,10 @@ pub enum PointerScope {
 /// can ride along in the content. `scope` is a closed enum (§2.7's `Option<String>`
 /// restricted to the four values it names).
 ///
-/// No typed facade (`to_parts`/`from_parts`) yet: its derived attribute would
-/// be `sys.at_uri.<hash>`, a store-owned reverse index that PR 15 adds together
-/// with pointer registration. [`Self::to_canonical_json`] /
-/// [`Self::from_canonical_json`] are the content encoding that facade will use.
+/// No typed facade (`to_parts`/`from_parts`): its derived attribute would be
+/// `sys.at_uri.<hash>`, a store-owned reverse index the store writes itself
+/// (`register_pointer`, PR 15). [`Self::to_canonical_json`] /
+/// [`Self::from_canonical_json`] are the content encoding the store persists.
 ///
 /// **Deserialization validates.** `Deserialize` goes through
 /// `DatasetPointerWire` and runs [`DatasetPointer::validate`], so plain

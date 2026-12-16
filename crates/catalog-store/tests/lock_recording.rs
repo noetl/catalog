@@ -1012,6 +1012,21 @@ fn locked_mode_selects_the_lock_revision_by_its_recorded_digest() {
 }
 
 fn publish_typed(s: &mut CatalogStore, resource_type: &str, path: &str) -> u32 {
+    // PR 15 (D3): the public `publish` refuses a pointer type
+    // (`dataset`/`artifact`/`model`); those are written only through
+    // `register_pointer` (a real pointer, under `<ns>/<segment>/<name>`).
+    if catalog_model::lineage::is_pointer_resource_type(resource_type) {
+        let locator = catalog_model::Locator::parse(&format!("s3://bucket/{path}")).unwrap();
+        return s
+            .register_pointer(
+                resource_type,
+                path,
+                &catalog_model::DatasetPointer::new(locator),
+                ACTOR,
+            )
+            .expect("register_pointer")
+            .revision;
+    }
     let content = format!("{{\"path\":\"{path}\"}}");
     s.publish(
         PublishRequest::new(resource_type, path, content, "application/json", ACTOR)
@@ -1037,7 +1052,7 @@ fn a_dependency_role_that_does_not_accept_the_pins_resource_type_refuses_the_loc
     let dir = tempfile::tempdir().unwrap();
     let mut s = open(dir.path(), true);
     let mut n = 0;
-    publish_typed(&mut s, "dataset", "ns/data");
+    publish_typed(&mut s, "dataset", "ns/datasets/data");
 
     // child_playbook -> a dataset: refused, nothing appended to c1-c4.
     publish(&mut s, "ns/app", "1");
@@ -1045,7 +1060,7 @@ fn a_dependency_role_that_does_not_accept_the_pins_resource_type_refuses_the_loc
         &mut s,
         "ns/app",
         1,
-        "ns/data",
+        "ns/datasets/data",
         role_spec(DepRole::ChildPlaybook, "step \"d\""),
     );
     let e =
@@ -1054,20 +1069,20 @@ fn a_dependency_role_that_does_not_accept_the_pins_resource_type_refuses_the_loc
     assert_eq!(
         e.to_string(),
         "invalid state: lock refused: dependency role child_playbook does not accept \
-         resource type dataset (ns/app@1 -> ns/data@1, step \"d\")"
+         resource type dataset (ns/app@1 -> ns/datasets/data@1, step \"d\")"
     );
     assert!(s.revisions("ns/locks/app").unwrap().is_empty());
     assert!(resolved_from(&s, "ns/app").is_empty());
 
     // A valid declaration of the same pin does not excuse an invalid one: an
     // unpinned `{"revision":1}` declaration and a declaration pinned at @1 have
-    // the same effective constraint, so both select the one entry ns/data@1.
+    // the same effective constraint, so both select the one entry ns/datasets/data@1.
     publish(&mut s, "ns/mixed", "1");
     depends_on(
         &mut s,
         "ns/mixed",
         1,
-        "ns/data",
+        "ns/datasets/data",
         DependencySpec {
             constraint: Constraint::Revision(1),
             ..role_spec(DepRole::Dataset, "step \"ok\"")
@@ -1077,7 +1092,7 @@ fn a_dependency_role_that_does_not_accept_the_pins_resource_type_refuses_the_loc
         &mut s,
         "ns/mixed",
         1,
-        "ns/data",
+        "ns/datasets/data",
         1,
         role_spec(DepRole::Credential, "step \"bad\""),
     );
@@ -1086,7 +1101,7 @@ fn a_dependency_role_that_does_not_accept_the_pins_resource_type_refuses_the_loc
     assert_eq!(
         e.to_string(),
         "invalid state: lock refused: dependency role credential does not accept \
-         resource type dataset (ns/mixed@1 -> ns/data@1, step \"bad\")"
+         resource type dataset (ns/mixed@1 -> ns/datasets/data@1, step \"bad\")"
     );
     assert!(s.revisions("ns/locks/mixed").unwrap().is_empty());
 
@@ -1096,7 +1111,7 @@ fn a_dependency_role_that_does_not_accept_the_pins_resource_type_refuses_the_loc
         &mut s,
         "ns/ok",
         1,
-        "ns/data",
+        "ns/datasets/data",
         role_spec(DepRole::Dataset, "step \"d\""),
     );
     let rec = record(&mut s, "ns/ok", 1).expect("a matching role is accepted");
@@ -1104,7 +1119,7 @@ fn a_dependency_role_that_does_not_accept_the_pins_resource_type_refuses_the_loc
     assert_eq!(rec.edges_appended, 1);
     let edges = resolved_from(&s, "ns/ok");
     assert_eq!(edges.len(), 1);
-    assert_eq!(edges[0].to_entity.path, "ns/data");
+    assert_eq!(edges[0].to_entity.path, "ns/datasets/data");
     assert!(
         matches!(&edges[0].kind, RelationKind::DependsOn(sp) if sp.role == DepRole::Dataset),
         "{:?}",
@@ -1115,7 +1130,10 @@ fn a_dependency_role_that_does_not_accept_the_pins_resource_type_refuses_the_loc
     let c = s
         .closure("ns/app", 1, GraphMode::Declared, None)
         .expect("the declared closure does not apply the role check");
-    assert!(c.nodes.iter().any(|n| n.id() == node("ns/data", 1)));
+    assert!(c
+        .nodes
+        .iter()
+        .any(|n| n.id() == node("ns/datasets/data", 1)));
 }
 
 /// **Review round 5 (owner sign-off item, behaviour kept):** lock dedup follows PR

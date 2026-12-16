@@ -272,15 +272,15 @@ impl Locator {
     }
 
     /// Lowercase hex sha256 of [`Self::normalized_key`]: the `<hash>` of the
-    /// future `sys.at_uri.<hash>` attribute (§2.7). Nothing here writes it; the
-    /// store does, in PR 15.
+    /// `sys.at_uri.<hash>` attribute (§2.7). Nothing here writes it; the store
+    /// does (`register_pointer`, PR 15).
     pub fn uri_hash(&self) -> String {
         Digest::sha256(self.canonical.as_bytes()).hex().to_string()
     }
 
-    /// `file://` locators are for development only. Refusing them in non-dev
-    /// namespaces is a policy decision of the store/API (PRs 15/20), not of the
-    /// model, which accepts them.
+    /// `file://` locators are for development only. The model accepts them; the
+    /// store refuses them on every pointer write since PR 15 (a per-namespace dev
+    /// policy is PR 20).
     pub fn is_dev_only(&self) -> bool {
         self.scheme == LocatorScheme::File
     }
