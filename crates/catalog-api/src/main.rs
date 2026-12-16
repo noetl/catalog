@@ -15,9 +15,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("catalog-server: store={root} listening on {addr}");
     if std::env::var(catalog_api::TOKEN_ENV).is_err() {
         // ⚠ Said at startup, because the alternative is discovering it as a 503 on the
-        // first write. Reads work without it by design.
+        // first write. v1 reads work without it by design; v2 reads (PR 19) need it.
         println!(
-            "  ⚠ {} is unset — every WRITE endpoint will return 503. Reads are open.",
+            "  ⚠ {} is unset — every WRITE endpoint and every /api/catalog/v2 read will \
+             return 503. v1 reads are open.",
             catalog_api::TOKEN_ENV
         );
     }

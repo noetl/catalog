@@ -130,6 +130,16 @@ privileged surface gets no permissive default) and **403** on a missing, malform
 mismatched header. Reads are open — the catalog's inventory is the platform's own object
 list, and it is the *mutation* that is privileged.
 
+The **v2 read API** (roadmap PR 19) adds `/api/catalog/v2/{resolve, resolve/batch,
+versions, blob, deps, locks, pointers, lineage, search}`. It is read-only and leaves the
+v1 routes unchanged. Unlike the v1 reads, **every v2 route requires the internal token**
+until scoped tokens exist (PR 21), checked by a router layer before any body is read.
+Blobs are served only for `playbook`, `lock` and `bundle` content whose recomputed
+digest matches (a lock holding credential-shaped text is a 404), `search` needs a `type`,
+`attr` or `tag` filter (`q` only narrows), and
+errors are typed JSON that never echo the request. See
+[docs/wiki/Ingest-and-API.md](docs/wiki/Ingest-and-API.md#v2-read-api-roadmap-pr-19).
+
 A registered `(path, version)` is **immutable**. Replaying `POST /api/catalog/objects` with
 the same content is an idempotent success that returns the original `op_seq`. The same
 `(path, version)` with different content is refused with **409** `already exists:`.
