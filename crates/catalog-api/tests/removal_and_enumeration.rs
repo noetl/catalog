@@ -29,6 +29,8 @@ use std::collections::BTreeSet;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-internal-token";
+/// PR 21: a `uses_credential.*` lookup needs the read-sensitive bearer.
+const READ_SENSITIVE: &str = "test-read-sensitive-token";
 
 struct Api {
     app: axum::Router,
@@ -38,10 +40,25 @@ struct Api {
 fn api() -> Api {
     let dir = tempfile::tempdir().expect("td");
     let store = CatalogStore::open(&StoreConfig::new(dir.path())).expect("open");
+    let state = ApiState::with_token(store, Some(TOKEN.to_string()))
+        .with_read_sensitive_token(Some(READ_SENSITIVE.to_string()))
+        // PR 21 (owner decision): the v1 sensitive lookup needs the `"*"` grant.
+        .with_token_namespaces(
+            catalog_api::NamespaceGrants::parse(r#"{"read-sensitive":["*"]}"#).expect("grants"),
+        );
     Api {
-        app: router(ApiState::with_token(store, Some(TOKEN.to_string()))),
+        app: router(state),
         _dir: dir,
     }
+}
+
+/// PR 21: a GET carrying the read-sensitive bearer (sensitive `by-attribute`).
+fn get_read_sensitive(path: &str) -> Request<Body> {
+    Request::builder()
+        .uri(path)
+        .header("authorization", format!("Bearer {READ_SENSITIVE}"))
+        .body(Body::empty())
+        .expect("r")
 }
 
 async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -191,7 +208,7 @@ async fn an_attribute_can_be_unset_and_the_reverse_index_follows() {
     }
     let (_, b) = call(
         &app,
-        get("/api/catalog/by-attribute?name=uses_credential.shared"),
+        get_read_sensitive("/api/catalog/by-attribute?name=uses_credential.shared"),
     )
     .await;
     assert_eq!(paths_of(&b), set(&["b/one", "b/two"]), "both carry it");
@@ -205,7 +222,7 @@ async fn an_attribute_can_be_unset_and_the_reverse_index_follows() {
 
     let (_, b) = call(
         &app,
-        get("/api/catalog/by-attribute?name=uses_credential.shared"),
+        get_read_sensitive("/api/catalog/by-attribute?name=uses_credential.shared"),
     )
     .await;
     assert_eq!(

@@ -632,10 +632,25 @@ pub struct ByAttribute {
     pub paths: Vec<String>,
 }
 
+/// ⚠ **Sensitive names need the read-sensitive bearer** (PR 21): a name
+/// [`crate::policy::is_sensitive_attribute`] flags (`uses_credential[.<alias>]`, any
+/// component naming a credential or secret, `sys.*`) answers "which objects use this
+/// credential", so it is refused without
+/// [`READ_SENSITIVE_TOKEN_ENV`](crate::READ_SENSITIVE_TOKEN_ENV)'s token — 503 when
+/// that scope is unconfigured, 403 for any other header, the internal token included
+/// ([`crate::auth::require_read_sensitive`], fixed v1 plain-text messages). Checked
+/// right after the query is parsed, before the store is touched. ⚠ Until v1 namespace
+/// checks land, the answer is not namespace-confined, so the read-sensitive scope must
+/// also hold the `"*"` grant in `CATALOG_TOKEN_NAMESPACES` (owner decision), else the
+/// same 403. Every other name is open, unchanged.
 pub async fn by_attribute(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Query(q): Query<ByAttributeQuery>,
 ) -> ApiResult<Json<ByAttribute>> {
+    if crate::policy::is_sensitive_attribute(&q.name) {
+        crate::auth::require_read_sensitive(&state, &headers)?;
+    }
     let paths = lock(&state)?
         .resources_with_attribute(&q.name)
         .map_err(store_err)?;
@@ -822,6 +837,18 @@ pub struct SkipView {
 /// **Ingest a whole source over the API.** Before this, ingestion over HTTP was one object
 /// at a time and the walker was reachable only from the CLI — which contradicted
 /// "API-only" for the one path that matters most.
+///
+/// ⚠ **Confined to the ingest roots** (PR 21; [`crate::ingest_roots`]). Order: the
+/// internal token (unchanged), the source syntax (unchanged 400), then the roots —
+/// **503** when `CATALOG_INGEST_ROOTS` is unset, **403** when the source or subpath is
+/// outside every root, crosses a symlink below a root, or cannot be resolved (fixed
+/// text; the path is never echoed) — then the confined walk: symlinks are never
+/// followed and hard links never read (each is reported as a skip, so the accounting
+/// still balances), files are opened once and checked against their `lstat`, and a
+/// tree that changes under the walk — or a listed file or blob that cannot be read —
+/// fails the whole request with nothing ingested. The internal-token check also runs
+/// earlier, in [`crate::policy::v1_guard`], before the body is read. The CLI's
+/// `catalog ingest` is unchanged.
 pub async fn ingest(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -837,6 +864,26 @@ pub async fn ingest(
             ),
         )
     })?;
+    // Collected in full before the store is locked or anything is registered. The walk
+    // (file reads, one git process per blob) is blocking work: it runs on the blocking
+    // pool, never on a runtime worker.
+    let roots = state.ingest_roots.clone();
+    let subpath = req.subpath;
+    let (source, collected) = tokio::task::spawn_blocking(move || {
+        let collected = crate::ingest_roots::collect(&roots, &source, &subpath);
+        (source, collected)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ingest: the source walk failed".to_string(),
+        )
+    })?;
+    let collected = collected.map_err(|refusal| {
+        let (status, text) = refusal.answer();
+        (status, text.to_string())
+    })?;
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -847,31 +894,38 @@ pub async fn ingest(
         // ⚠ A changed file at an already-registered `(path, version)` is NOT an error
         // here: ingest records it as a `version conflict` skip and continues (PR 9), so
         // the caller gets the normal accounting with that skip in it. What can still
-        // fail is the source itself (unreadable dir, bad git ref) or the store.
-        catalog_ingest::ingest(&mut *s, &source, &req.subpath, at)
+        // fail is the store.
+        catalog_ingest::ingest_docs(&mut *s, collected.docs, at)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("ingest: {e}")))?
     };
 
     // ⚠ The accounting is reported, not asserted away. A caller must be able to see that
     // the walk balanced, because `scanned=N registered=N skipped=0` is also what a run
-    // that silently dropped files looks like.
+    // that silently dropped files looks like. A symlink the walk did not follow is part
+    // of the denominator and of the skips.
+    let mut skipped: Vec<SkipView> = res
+        .skipped
+        .iter()
+        .map(|(p, r)| SkipView {
+            origin: p.display().to_string(),
+            reason: r.to_string(),
+        })
+        .collect();
+    skipped.extend(collected.refused.iter().map(|(p, reason)| SkipView {
+        origin: p.display().to_string(),
+        reason: reason.to_string(),
+    }));
+    let scanned = res.scanned + collected.refused.len();
     Ok(Json(IngestResult {
         source: source.label(),
-        scanned: res.scanned,
+        scanned,
         registered: res.registered,
         relations: res.relations,
         attributes: res.attributes,
-        skipped: res
-            .skipped
-            .iter()
-            .map(|(p, r)| SkipView {
-                origin: p.display().to_string(),
-                reason: r.to_string(),
-            })
-            .collect(),
+        accounts_for_every_file: res.registered + skipped.len() == scanned,
+        skipped,
         by_kind: res.by_kind.clone(),
         new_types: res.new_types.iter().cloned().collect(),
-        accounts_for_every_file: res.accounts_for_every_file(),
     }))
 }
 

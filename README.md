@@ -128,12 +128,33 @@ Writes and the lifecycle tick require the internal bearer token, mirroring
 `noetl/server`'s `/api/internal/*` guard: **503** when the token is unconfigured (a
 privileged surface gets no permissive default) and **403** on a missing, malformed or
 mismatched header. Reads are open — the catalog's inventory is the platform's own object
-list, and it is the *mutation* that is privileged.
+list, and it is the *mutation* that is privileged — **except** a sensitive
+`by-attribute` lookup (`uses_credential*`, `sys.*`, names holding `credential`,
+`secret` or a credential key), which needs `CATALOG_TOKEN_READ_SENSITIVE` (roadmap
+PR 21; 503 while unset, and the internal token is not accepted). Because v1 has no
+namespace checks yet, that v1 lookup answers every namespace, so it also requires the
+read-sensitive scope's `CATALOG_TOKEN_NAMESPACES` entry to be `["*"]`; with a narrower
+grant (or none) the read-sensitive token gets the same v1 403.
+
+**Scoped tokens (roadmap PR 21).** One policy table maps every route to the tokens it
+accepts, checked before any body is read; a route missing from it is refused.
+`CATALOG_TOKEN_READ_SENSITIVE` (sensitive reads only), `CATALOG_TOKEN_PUBLISH` (v2
+publish, tags, pointers, non-yank lifecycle) and `CATALOG_TOKEN_ADMIN` (the yank only)
+are **unset by default and never fall back** to the internal token, which gains nothing
+new. `CATALOG_TOKEN_NAMESPACES` (JSON) limits each scoped token to its namespaces (none
+without an entry; the v1 sensitive lookup above is the deferred exception, gated on
+`"*"`). `POST /api/catalog/ingest` reads only under `CATALOG_INGEST_ROOTS` (unset: 503),
+never follows a symlink, never reads a hard link, and refuses a git repository whose
+metadata points elsewhere (alternates, symlinks, hard links or special files anywhere
+in `.git`, includes, partial clones; clone a local repository with `--no-hardlinks`).
+Files and blobs over 4 MiB are refused (400). See
+[docs/wiki/Ingest-and-API.md](docs/wiki/Ingest-and-API.md#scoped-tokens-roadmap-pr-21).
 
 The **v2 read API** (roadmap PR 19) adds `/api/catalog/v2/{resolve, resolve/batch,
 versions, blob, deps, locks, pointers, lineage, search}`. It is read-only and leaves the
 v1 routes unchanged. Unlike the v1 reads, **every v2 route requires the internal token**
-until scoped tokens exist (PR 21), checked by a router layer before any body is read.
+by default (`CATALOG_V2_READS_OPEN=on` opens the plain reads, PR 21), checked by a
+router layer before any body is read.
 Blobs are served only for `playbook`, `lock` and `bundle` content whose recomputed
 digest matches (a lock holding credential-shaped text is a 404), `search` needs a `type`,
 `attr` or `tag` filter (`q` only narrows), and
@@ -142,7 +163,8 @@ errors are typed JSON that never echo the request. See
 
 The **v2 write API** (roadmap PR 20a) adds `POST /api/catalog/v2/{publish, import,
 lifecycle, pointers, lineage/observed}` and `PUT`/`DELETE /api/catalog/v2/tags/{*path}`
-(bundles, keys and trust are PR 20b). Every write needs the internal token, is **503**
+(bundles, keys and trust are PR 20b). Every write needs the internal token (or, since
+PR 21, the publish token where the table allows it), is **503**
 while `CATALOG_V2_WRITES` is off, refuses the `system` namespace, managed types and
 inline secret material, and accepts an optional `Idempotency-Key` (in memory, lost on
 restart, at most 4096 keys; a concurrent request with an in-flight key is 409, and a new

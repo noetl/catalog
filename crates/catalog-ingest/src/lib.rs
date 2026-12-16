@@ -295,6 +295,20 @@ pub fn ingest<S: CatalogRepository + ?Sized>(
     at: i64,
 ) -> std::io::Result<Ingested> {
     let docs = source.collect(subpath)?;
+    ingest_docs(store, docs, at)
+}
+
+/// Register documents a caller has already collected — exactly what [`ingest`] does
+/// after [`Source::collect`], with the same accounting, skips and metrics.
+///
+/// The API (roadmap PR 21) collects through its own **confined** walker (ingest
+/// roots, no symlink following, open-once reads) and registers through this, so the
+/// registration semantics cannot drift between the CLI and the API.
+pub fn ingest_docs<S: CatalogRepository + ?Sized>(
+    store: &mut S,
+    docs: Vec<SourceDoc>,
+    at: i64,
+) -> std::io::Result<Ingested> {
     let mut result = Ingested {
         scanned: docs.len(),
         ..Default::default()

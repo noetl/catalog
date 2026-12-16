@@ -1357,10 +1357,6 @@ async fn search_and_combines_its_filters() {
         ("q=ns", "prefix_needs_filter"),
         ("q=ns/datasets", "prefix_needs_filter"),
         ("type=&attr=&tag=&q=ns", "prefix_needs_filter"),
-        ("attr=uses_credential.pg_main", "attribute_refused"),
-        ("attr=uses_credential", "attribute_refused"),
-        ("attr=labels.credential_owner", "attribute_refused"),
-        ("attr=sys.tag.prod", "attribute_refused"),
         ("tag=V1", "invalid_tag"),
         ("type=playbook&q=/", "invalid_prefix"),
         ("type=playbook&limit=10", "invalid_query"),
@@ -1368,6 +1364,19 @@ async fn search_and_combines_its_filters() {
     ];
     for (query, code) in cases {
         fails(&f.app, search(query), BAD, code).await;
+    }
+    // PR 21: a sensitive attribute search needs the read-sensitive token (the internal
+    // token is not accepted); this fixture configures none, so the route is unconfigured
+    // for it (tests/scoped_auth.rs covers the configured cases).
+    let sensitive = [
+        "attr=uses_credential.pg_main",
+        "attr=uses_credential",
+        "attr=labels.credential_owner",
+        "attr=sys.tag.prod",
+    ];
+    for query in sensitive {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        fails(&f.app, search(query), unavailable, "scope_unconfigured").await;
     }
 }
 

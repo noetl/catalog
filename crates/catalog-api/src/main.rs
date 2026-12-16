@@ -1,6 +1,6 @@
 //! `catalog-server` — serves `/api/catalog/*` over an EHDB-backed store.
 
-use catalog_api::{router, ApiState};
+use catalog_api::{router, ApiState, AuthClass};
 use catalog_store::{CatalogStore, StoreConfig};
 
 #[tokio::main]
@@ -10,26 +10,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = CatalogStore::open(&StoreConfig::new(&root))?;
     catalog_store::metrics::init();
-    let app = router(ApiState::new(store));
+    // PR 21: an invalid CATALOG_V2_READS_OPEN, CATALOG_TOKEN_NAMESPACES or
+    // CATALOG_INGEST_ROOTS fails startup here (the message names the variable, never
+    // its value).
+    let state = ApiState::new(store)?;
 
     println!("catalog-server: store={root} listening on {addr}");
-    if std::env::var(catalog_api::TOKEN_ENV).is_err() {
-        // ⚠ Said at startup, because the alternative is discovering it as a 503 on the
-        // first write. v1 reads work without it by design; v2 reads (PR 19) need it.
+    // ⚠ Said at startup, because the alternative is discovering each as a 503 later.
+    // Only variable names and states are printed, never a token, path or namespace.
+    if !state.configured(AuthClass::Internal) {
         println!(
-            "  ⚠ {} is unset — every WRITE endpoint and every /api/catalog/v2 read will \
-             return 503. v1 reads are open.",
+            "  ⚠ {} is unset — every WRITE endpoint, ingest, tick and every /api/catalog/v2 \
+             route will return 503. v1 reads are open.",
             catalog_api::TOKEN_ENV
         );
     }
-    if std::env::var(catalog_api::ADMIN_TOKEN_ENV).is_err() {
-        // PR 20a: no fallback to the internal token, so say it once here.
+    let scoped = [
+        (
+            AuthClass::ReadSensitive,
+            "sensitive reads (credential, secret and sys.* attribute lookups) return 503",
+        ),
+        (
+            AuthClass::Publish,
+            "only the internal token can publish, move tags, register pointers or deprecate",
+        ),
+        (
+            AuthClass::Admin,
+            "the admin action (POST /api/catalog/v2/lifecycle to `yanked`) returns 503",
+        ),
+    ];
+    for (class, what) in scoped {
+        if !state.configured(class) {
+            println!(
+                "  ⚠ {} is unset (or blank, or equal to another catalog token) — {what}.",
+                class.env()
+            );
+        } else if !state.token_namespaces().has_entry(class) {
+            println!(
+                "  ⚠ {} is set but {} grants it no namespace — it may touch none.",
+                class.env(),
+                catalog_api::TOKEN_NAMESPACES_ENV
+            );
+        }
+    }
+    // The v1 sensitive lookup is not namespace-confined yet, so it needs the "*" grant
+    // (owner decision); say so when the read-sensitive token cannot use it.
+    if state.configured(AuthClass::ReadSensitive)
+        && !state.token_namespaces().has_every(AuthClass::ReadSensitive)
+    {
         println!(
-            "  ⚠ {} is unset — the admin action (POST /api/catalog/v2/lifecycle to \
-             `yanked`) will return 503.",
-            catalog_api::ADMIN_TOKEN_ENV
+            "  ⚠ {} is not granted \"*\" in {} — v1 sensitive lookups \
+             (GET /api/catalog/by-attribute for a credential, secret or sys.* name) \
+             return 403 for it; v2 sensitive searches are limited to its granted \
+             namespaces.",
+            AuthClass::ReadSensitive.env(),
+            catalog_api::TOKEN_NAMESPACES_ENV
         );
     }
+    if state.v2_reads_open() {
+        println!(
+            "  ⚠ {} is on — the plain /api/catalog/v2 reads need no token (sensitive \
+             reads and every write still do).",
+            catalog_api::V2_READS_OPEN_ENV
+        );
+    }
+    if state.ingest_roots().is_empty() {
+        println!(
+            "  ⚠ {} is unset — POST /api/catalog/ingest will return 503.",
+            catalog_api::INGEST_ROOTS_ENV
+        );
+    }
+    let app = router(state);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())

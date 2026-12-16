@@ -16,10 +16,17 @@
 //!
 //! `search`'s `q` only narrows another filter; it is never a filter on its own.
 //!
-//! # Auth (owner sign-off item)
+//! # Auth (owner sign-off item; scoped since PR 21)
 //!
-//! **Every route requires the internal token** ([`require_internal_token`]: 503 when it
-//! is unconfigured, 403 when missing or wrong). It is enforced by a **middleware
+//! **Every route requires the internal token by default** (503 when it is
+//! unconfigured, 403 when missing or wrong). PR 21 ([`crate::policy`]): with
+//! `CATALOG_V2_READS_OPEN=on` the plain reads need no token (the internal token unset
+//! is still 503 everywhere); `search` with a **sensitive** `attr=`
+//! ([`crate::policy::is_sensitive_attribute`]) needs the **read-sensitive** token
+//! instead — 503 `scope_unconfigured` when that scope is unset, the uniform 403 for
+//! any other bearer (the internal token included), and 403 `namespace_forbidden`
+//! unless the token holds `"*"` or `q` names a namespace it is granted. PR 19 refused
+//! those searches with 400 `attribute_refused`. It is enforced by a **middleware
 //! `route_layer` on the v2 routes** ([`guard`], the outermost layer of each route in
 //! [`routes`]), so it runs before any `Path`/`Query`/`Json` extractor. What it covers,
 //! exactly (axum 0.8: `Router::route_layer` → `MethodRouter::layer`, which wraps every
@@ -59,8 +66,8 @@
 //! buffered** (the 1 MiB cap is enforced later, by the `Json` extractor, only for an
 //! authenticated request). Each handler also re-checks the token (a cheap defensive
 //! check, never reached by an unauthenticated request). A departure from §6 "reads stay
-//! open" until PR 21's scoped tokens exist; the v1 read routes are unchanged and still
-//! open.
+//! open" unless `CATALOG_V2_READS_OPEN=on`; the v1 read routes are unchanged and still
+//! open (except a sensitive v1 `by-attribute`, PR 21).
 //!
 //! # Canonical path parameters
 //!
@@ -156,8 +163,8 @@ use catalog_model::{
 use catalog_store::{CatalogStore, DigestScan};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::require_internal_token;
-use crate::ApiState;
+use crate::auth::{bearer_class, AuthClass};
+use crate::{namespaces, policy, ApiState};
 
 /// Largest request body a v2 route reads (1 MiB); larger is 413.
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -237,18 +244,26 @@ pub fn routes(state: &ApiState) -> Router<ApiState> {
         .route_layer(middleware::from_fn_with_state(state.clone(), guard))
 }
 
-/// **The v2 gate, before any extraction.** 1. the internal token ([`authorize`]:
-/// 503/403); 2. only non-ASCII percent-escapes in the raw request path (400
+/// **The v2 gate, before any extraction.** 1. the route's scopes
+/// ([`policy::v2_edge`]: 503/403; the authenticated [`AuthClass`] goes into the
+/// request's extensions); 2. only non-ASCII percent-escapes in the raw request path (400
 /// `percent_encoded_path`, see the module docs and
 /// [`raw_path_escapes_are_acceptable`]). Reads only the headers and the URI: never
 /// the body, which is passed on unread.
-pub async fn guard(State(state): State<ApiState>, req: Request, next: Next) -> Response {
-    if let Err(e) = authorize(&state, req.headers()) {
-        let mut res = e.into_response();
-        // Marked so `crate::router`'s outer wrapper strips the `Allow` axum adds
-        // after this guard (and every layer of the app router) has answered.
-        res.extensions_mut().insert(AuthRefusal);
-        return res;
+pub async fn guard(State(state): State<ApiState>, mut req: Request, next: Next) -> Response {
+    let route = policy::matched_route(&req);
+    match policy::v2_edge(&state, req.method(), &route, req.headers()) {
+        Err(e) => {
+            let mut res = e.into_response();
+            // Marked so `crate::router`'s outer wrapper strips the `Allow` axum adds
+            // after this guard (and every layer of the app router) has answered.
+            res.extensions_mut().insert(AuthRefusal);
+            return res;
+        }
+        Ok(Some(class)) => {
+            req.extensions_mut().insert(class);
+        }
+        Ok(None) => {}
     }
     // The raw path as received (never decoded). Merged, not nested, so it is the full
     // request path; a nested router would still see every path parameter here.
@@ -259,6 +274,12 @@ pub async fn guard(State(state): State<ApiState>, req: Request, next: Next) -> R
              characters of the canonical path or digest as is",
         )
         .into_response();
+    }
+    // A method the path does not serve (authorized for the internal token only) never
+    // reaches an inner service: axum's own 405, answered here (`Allow` is added by
+    // axum outside this layer).
+    if policy::lookup(req.method().as_str(), &route) == policy::Lookup::MethodNotServed {
+        return policy::method_not_served();
     }
     next.run(req).await
 }
@@ -625,26 +646,97 @@ fn select_failure(e: SelectError) -> V2Error {
 // shared steps
 // ---------------------------------------------------------------------------
 
-/// The token check. Enforced for every v2 request by [`guard`] before extraction, and
-/// repeated first in every handler as a cheap defensive check (should the layer ever be
-/// dropped from [`routes`]). Its v1 message is replaced by fixed v2 text.
+/// 503 `unconfigured`: the internal token is unset, so every v2 route is refused
+/// (settled). Byte-identical to PR 19/20a.
+pub(crate) fn unconfigured() -> V2Error {
+    V2Error::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unconfigured",
+        "the catalog v2 API is not configured: the internal API token is unset on the \
+         server",
+    )
+}
+
+/// The uniform 403 of every v2 auth refusal (missing, malformed or wrong bearer, or
+/// another scope's token). Byte-identical to PR 19/20a; it names no scope.
+pub(crate) fn forbidden() -> V2Error {
+    V2Error::new(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "the catalog v2 API requires a valid internal API bearer token",
+    )
+}
+
+/// 503 `scope_unconfigured` (PR 21): every scope the route accepts is unconfigured.
+pub(crate) fn scope_unconfigured() -> V2Error {
+    V2Error::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "scope_unconfigured",
+        "this route is not configured: no token it accepts is set on the server",
+    )
+}
+
+/// 403 `namespace_forbidden` (PR 21): the scoped token is not granted the namespace
+/// the request targets (`CATALOG_TOKEN_NAMESPACES`). Names neither.
+pub(crate) fn namespace_forbidden() -> V2Error {
+    V2Error::new(
+        StatusCode::FORBIDDEN,
+        "namespace_forbidden",
+        "this token is not authorized for the namespace the request targets",
+    )
+}
+
+/// The plain-read check. Enforced for every v2 request by [`guard`] before extraction
+/// ([`policy::v2_edge`]), and repeated first in every read handler as a cheap
+/// defensive check (should the layer ever be dropped from [`routes`]): 503 without the
+/// internal token; with [`crate::V2_READS_OPEN_ENV`] on, no token is needed; otherwise
+/// only the internal token is accepted.
 pub(crate) fn authorize(state: &ApiState, headers: &HeaderMap) -> V2Result<()> {
-    require_internal_token(state, headers).map_err(|(status, _)| {
-        if status == StatusCode::SERVICE_UNAVAILABLE {
-            V2Error::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unconfigured",
-                "the catalog v2 API is not configured: the internal API token is unset on \
-                 the server",
-            )
-        } else {
-            V2Error::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "the catalog v2 API requires a valid internal API bearer token",
-            )
-        }
-    })
+    if state.token.is_none() {
+        return Err(unconfigured());
+    }
+    if state.v2_reads_open || bearer_class(state, headers) == Some(AuthClass::Internal) {
+        return Ok(());
+    }
+    Err(policy::refusal(state, policy::INTERNAL))
+}
+
+/// `search`'s check, once the query is parsed (PR 21). A **sensitive** `attr=`
+/// ([`policy::is_sensitive_attribute`]) needs the read-sensitive token and nothing
+/// else (the internal token is refused, and open reads do not open it): 503
+/// `scope_unconfigured` when that scope is unset, the uniform 403 for any other
+/// bearer, and 403 `namespace_forbidden` unless the scope holds `"*"` or `q` names a
+/// namespace it is granted ([`namespaces::namespace_of_prefix`]: the prefix is parsed
+/// by `CatalogPath`, never compared as a string; [`search`] passes the original
+/// decoded `q`, untrimmed, and filters on that same string). Anything else is a plain read
+/// ([`authorize`]).
+fn authorize_search(
+    state: &ApiState,
+    headers: &HeaderMap,
+    sensitive: bool,
+    prefix: Option<&str>,
+) -> V2Result<()> {
+    if !sensitive {
+        return authorize(state, headers);
+    }
+    if state.token.is_none() {
+        return Err(unconfigured());
+    }
+    if bearer_class(state, headers) != Some(AuthClass::ReadSensitive) {
+        return Err(policy::refusal(state, policy::READ_SENSITIVE));
+    }
+    let grants = &state.namespaces;
+    if grants.has_every(AuthClass::ReadSensitive) {
+        return Ok(());
+    }
+    let granted = prefix
+        .and_then(namespaces::namespace_of_prefix)
+        .is_some_and(|ns| grants.allows(AuthClass::ReadSensitive, &ns));
+    if granted {
+        Ok(())
+    } else {
+        Err(namespace_forbidden())
+    }
 }
 
 /// The concrete store, under the one single-writer mutex (see `crate::ConcreteStore`).
@@ -1376,17 +1468,12 @@ pub struct SearchResult {
     pub items: Vec<SearchItem>,
 }
 
-/// Whether `search?attr=` refuses this attribute name until PR 21's scoped tokens:
-/// `uses_credential` / `uses_credential.*` (the "who uses this credential" question,
-/// §6 read-sensitive), any other name mentioning a credential or a secret, and the
-/// reserved `sys.*` namespace (internal index rows; tags have their own filter).
-/// ASCII case-insensitive.
+/// Whether `search?attr=` treats this attribute name as **sensitive** — PR 19 refused
+/// these outright (400); since PR 21 they need the read-sensitive token
+/// ([`authorize_search`]). The predicate is the one shared with v1 `by-attribute`,
+/// [`policy::is_sensitive_attribute`] (a superset of PR 19's rule).
 pub fn is_refused_search_attribute(name: &str) -> bool {
-    let n = name.trim().to_ascii_lowercase();
-    n.starts_with("uses_credential")
-        || n.contains("credential")
-        || n.contains("secret")
-        || n.starts_with("sys.")
+    policy::is_sensitive_attribute(name)
 }
 
 fn invalid_tag_filter() -> V2Error {
@@ -1453,12 +1540,18 @@ pub async fn search(
     headers: HeaderMap,
     q: Result<Query<SearchQuery>, QueryRejection>,
 ) -> V2Result<Json<SearchResult>> {
-    authorize(&state, &headers)?;
+    // Which scope is needed depends on `attr=`, so the full check runs right after
+    // the query is parsed (and before any store access); only the unconfigured
+    // deployment is refused before that.
+    if state.token.is_none() {
+        return Err(unconfigured());
+    }
     let q = query(q)?;
     let resource_type = filter_value(q.resource_type).map(|t| t.to_lowercase());
     let attr = filter_value(q.attr);
     let tag = filter_value(q.tag);
-    let prefix = match filter_value(q.q) {
+    let raw_q = q.q;
+    let prefix = match filter_value(raw_q.clone()) {
         None => None,
         Some(p) => {
             let p = p.trim_end_matches('/').to_string();
@@ -1471,6 +1564,18 @@ pub async fn search(
             Some(p)
         }
     };
+    let sensitive = attr.as_deref().is_some_and(policy::is_sensitive_attribute);
+    // ⚠ A namespace-restricted sensitive search authorizes the **original** decoded
+    // `q`, never the trimmed form above: a non-canonical spelling (`muno/x/`,
+    // ` muno`, `muno//x`, `./muno`, …) is not a `CatalogPath` prefix, so it names no
+    // granted namespace and is the 403 `namespace_forbidden` before any store access.
+    // The search then filters on exactly that authorized string.
+    let prefix = if sensitive && !state.namespaces.has_every(AuthClass::ReadSensitive) {
+        raw_q.filter(|p| !p.is_empty())
+    } else {
+        prefix
+    };
+    authorize_search(&state, &headers, sensitive, prefix.as_deref())?;
     if resource_type.is_none() && attr.is_none() && tag.is_none() {
         return Err(if prefix.is_some() {
             V2Error::bad_request(
@@ -1485,14 +1590,6 @@ pub async fn search(
             )
         });
     }
-    if attr.as_deref().is_some_and(is_refused_search_attribute) {
-        return Err(V2Error::bad_request(
-            "attribute_refused",
-            "credential-revealing attributes (uses_credential.* and similar) and the \
-             reserved sys.* names are not searchable until scoped tokens (roadmap PR 21)",
-        ));
-    }
-
     let s = store(&state)?;
     // At least one of the three complete filter sets is given (checked above), so the
     // intersection is never built from a partial universe.

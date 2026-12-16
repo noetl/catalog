@@ -20,7 +20,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use catalog_api::v2::MAX_BODY_BYTES;
 use catalog_api::v2_write::ROUTES;
-use catalog_api::{router, ApiState, SharedRepository};
+use catalog_api::{router, ApiState, NamespaceGrants, SharedRepository};
 use catalog_model::lifecycle::{MEDIA_TYPE_LOCK, MEDIA_TYPE_PLAYBOOK};
 use catalog_model::{
     Attribute, AttributeValue, DatasetPointer, Entity, EntityRef, Lifecycle, Locator, Provenance,
@@ -114,7 +114,13 @@ fn build(v2_writes: bool, token: Option<&str>, admin: AdminConfig) -> Fixture {
         AdminConfig::Unset => None,
         AdminConfig::EqualToInternal => token.map(str::to_string),
     };
-    let state = ApiState::with_token(s, token.map(str::to_string)).with_admin_token(admin);
+    // PR 21: a scoped token touches no namespace unless `CATALOG_TOKEN_NAMESPACES`
+    // grants it one; the admin yanks below are on `ns/...`, so the admin scope holds
+    // every namespace here (tests/namespace_authz.rs covers the narrower grants).
+    let every = NamespaceGrants::parse(r#"{"admin":["*"]}"#).expect("grants");
+    let state = ApiState::with_token(s, token.map(str::to_string))
+        .with_admin_token(admin)
+        .with_token_namespaces(every);
     Fixture {
         store: state.store.clone(),
         app: router(state),
