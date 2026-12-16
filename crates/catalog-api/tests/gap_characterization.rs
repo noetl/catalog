@@ -20,6 +20,8 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-internal-token";
+/// PR 21: the read-sensitive token the flipped by-attribute gap needs.
+const READ_SENSITIVE: &str = "test-read-sensitive-token";
 
 struct Api {
     app: axum::Router,
@@ -32,7 +34,12 @@ struct Api {
 fn api() -> Api {
     let dir = tempfile::tempdir().expect("td");
     let store = CatalogStore::open(&StoreConfig::new(dir.path())).expect("open");
-    let state = ApiState::with_token(store, Some(TOKEN.to_string()));
+    let state = ApiState::with_token(store, Some(TOKEN.to_string()))
+        .with_read_sensitive_token(Some(READ_SENSITIVE.to_string()))
+        // PR 21 (owner decision): the v1 sensitive lookup needs the `"*"` grant.
+        .with_token_namespaces(
+            catalog_api::NamespaceGrants::parse(r#"{"read-sensitive":["*"]}"#).expect("grants"),
+        );
     Api {
         store: state.store.clone(),
         app: router(state),
@@ -123,34 +130,50 @@ async fn register_parent(app: &axum::Router) {
     assert_eq!(b["relations"], 1, "{b}");
 }
 
-/// **Gap: the sensitive reverse lookup is unauthenticated.** `GET
+fn get_with_bearer(path: &str, token: &str) -> Request<Body> {
+    Request::builder()
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .expect("req")
+}
+
+/// **Gap closed: the sensitive reverse lookup needs the read-sensitive scope.** `GET
 /// /api/catalog/by-attribute?name=uses_credential.<alias>` answers "which objects use
-/// this credential" with **no** bearer token, and with a token configured on the
-/// server, so this is not the unconfigured-token path.
+/// this credential".
 ///
-/// FLIPPED BY PR 21 (scopes / read-sensitive enforcement): `by-attribute` for
-/// `uses_credential.*` must require the `read-sensitive` scope, so an unauthenticated
-/// call must be refused (403) instead of answering.
+/// FLIPPED BY PR 21 (scopes / read-sensitive enforcement): it was answered with **no**
+/// bearer token (200); it now requires the `read-sensitive` token, so an
+/// unauthenticated call — and a call with the internal token (no implication between
+/// scopes) — is refused with 403, and only the read-sensitive bearer gets the answer.
+/// A non-credential attribute stays open.
 #[tokio::test]
 async fn gap_by_attribute_unauthenticated_answers_uses_credential_queries() {
     let Api { app, _dir, .. } = api();
     register_parent(&app).await;
 
-    let (st, body) = call(
-        &app,
-        get_unauthenticated("/api/catalog/by-attribute?name=uses_credential.gap_secret_alias"),
-    )
-    .await;
+    let uri = "/api/catalog/by-attribute?name=uses_credential.gap_secret_alias";
+    let (st, body) = call(&app, get_unauthenticated(uri)).await;
     assert_eq!(
         st,
-        StatusCode::OK,
-        "CURRENT BEHAVIOR: no bearer token is required: {body}"
+        StatusCode::FORBIDDEN,
+        "PR 21: no bearer token is refused: {body}"
     );
+    assert!(!body.to_string().contains("gap/parent"), "{body}");
+    let (st, body) = call(&app, get_with_bearer(uri, TOKEN)).await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "the internal token is not read-sensitive"
+    );
+    assert!(!body.to_string().contains("gap/parent"), "{body}");
+    let (st, body) = call(&app, get_with_bearer(uri, READ_SENSITIVE)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["name"], "uses_credential.gap_secret_alias");
     assert_eq!(body["count"], 1);
     assert_eq!(body["paths"], serde_json::json!(["gap/parent"]));
 
-    // And a non-credential attribute, for completeness: all of by-attribute is open.
+    // And a non-credential attribute, for completeness: still open.
     let (st, body) = call(
         &app,
         get_unauthenticated("/api/catalog/by-attribute?name=uses_tool.postgres"),

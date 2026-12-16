@@ -21,6 +21,8 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-internal-token";
+/// PR 21: sensitive `by-attribute` lookups (`uses_credential.*`, `sys.*`) need it.
+const READ_SENSITIVE: &str = "test-read-sensitive-token";
 
 /// ⚠ No process-global anywhere in this file. The expected token is injected into
 /// `ApiState`, so these tests need no env mutation and therefore no lock and no `unsafe`.
@@ -39,14 +41,47 @@ fn api() -> Api {
     api_with_token(Some(TOKEN.to_string()))
 }
 
+/// PR 21 (owner decision): the v1 sensitive lookup is not namespace-confined, so it
+/// needs the read-sensitive token **and** its `"*"` namespace grant.
+fn read_sensitive_everywhere() -> catalog_api::NamespaceGrants {
+    catalog_api::NamespaceGrants::parse(r#"{"read-sensitive":["*"]}"#).expect("grants")
+}
+
 /// An API with an explicit token, including `None` for "unconfigured".
 fn api_with_token(token: Option<String>) -> Api {
     let dir = tempfile::tempdir().expect("td");
     let store = CatalogStore::open(&StoreConfig::new(dir.path())).expect("open");
+    let state = ApiState::with_token(store, token)
+        .with_read_sensitive_token(Some(READ_SENSITIVE.to_string()))
+        .with_token_namespaces(read_sensitive_everywhere());
     Api {
-        app: router(ApiState::with_token(store, token)),
+        app: router(state),
         _dir: dir,
     }
+}
+
+/// PR 21: an API whose ingest may read under `root` (`CATALOG_INGEST_ROOTS`).
+fn api_with_ingest_root(root: &std::path::Path) -> Api {
+    let dir = tempfile::tempdir().expect("td");
+    let store = CatalogStore::open(&StoreConfig::new(dir.path())).expect("open");
+    let state = ApiState::with_token(store, Some(TOKEN.to_string()))
+        .with_read_sensitive_token(Some(READ_SENSITIVE.to_string()))
+        .with_token_namespaces(read_sensitive_everywhere())
+        .with_ingest_roots([root])
+        .expect("ingest root");
+    Api {
+        app: router(state),
+        _dir: dir,
+    }
+}
+
+/// PR 21: a GET carrying the read-sensitive bearer.
+fn get_read_sensitive(path: &str) -> Request<Body> {
+    Request::builder()
+        .uri(path)
+        .header("authorization", format!("Bearer {READ_SENSITIVE}"))
+        .body(Body::empty())
+        .expect("req")
 }
 
 async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -250,7 +285,7 @@ async fn the_whole_catalog_is_exercisable_over_http() {
     ] {
         let (st, b) = call(
             &app,
-            get(&format!(
+            get_read_sensitive(&format!(
                 "/api/catalog/by-attribute?name=uses_credential.{alias}"
             )),
         )
@@ -782,8 +817,8 @@ async fn the_constraints_are_published_and_match_what_is_enforced() {
 /// so enforcement leaked into extraction and the real corpus failed to ingest at all.
 #[tokio::test]
 async fn ingestion_records_a_value_the_platform_would_reject() {
-    let Api { app, _dir } = api();
     let dir = tempfile::tempdir().expect("td");
+    let Api { app, _dir } = api_with_ingest_root(dir.path());
     let src = dir.path().join("pb");
     std::fs::create_dir_all(&src).expect("mkdir");
     std::fs::write(
@@ -836,8 +871,8 @@ async fn ingestion_records_a_value_the_platform_would_reject() {
 /// Bulk ingest over HTTP reports its denominator and every skip reason.
 #[tokio::test]
 async fn bulk_ingest_over_http_reports_the_denominator() {
-    let Api { app, _dir } = api();
     let dir = tempfile::tempdir().expect("td");
+    let Api { app, _dir } = api_with_ingest_root(dir.path());
     let src = dir.path().join("objs");
     std::fs::create_dir_all(&src).expect("mkdir");
     for (f, body) in [
@@ -1094,8 +1129,8 @@ async fn a_relation_endpoint_in_the_reverse_key_space_is_400() {
 /// the source is still catalogued.
 #[tokio::test]
 async fn bulk_ingest_reports_a_changed_file_at_the_same_version_as_a_skip() {
-    let Api { app, _dir } = api();
     let dir = tempfile::tempdir().expect("td");
+    let Api { app, _dir } = api_with_ingest_root(dir.path());
     let src = dir.path().join("objs");
     std::fs::create_dir_all(&src).expect("mkdir");
     std::fs::write(
@@ -1192,7 +1227,10 @@ async fn a_reserved_sys_attribute_is_refused_by_the_v1_write_routes_and_still_re
         // Reopen with the gate as this iteration says: the refusal does not depend on it.
         let store =
             CatalogStore::open(&StoreConfig::new(dir.path()).with_v2_writes(gate)).expect("open");
-        let app = router(ApiState::with_token(store, Some(TOKEN.to_string())));
+        let state = ApiState::with_token(store, Some(TOKEN.to_string()))
+            .with_read_sensitive_token(Some(READ_SENSITIVE.to_string()))
+            .with_token_namespaces(read_sensitive_everywhere());
+        let app = router(state);
 
         for name in ["sys.tag.prod", "sys.tag.canary", "sys.semver.1.0.0", "sys."] {
             let (st, body) = call(
@@ -1234,7 +1272,10 @@ async fn a_reserved_sys_attribute_is_refused_by_the_v1_write_routes_and_still_re
         assert_eq!(tag["value"]["type"], "ref", "{b}");
         assert_eq!(tag["value"]["value"]["path"], "tags/p", "{b}");
         assert_eq!(tag["value"]["value"]["version"], 1, "{b}");
-        let (st, b) = call(&app, get("/api/catalog/by-attribute?name=sys.tag.prod")).await;
+        // PR 21: a `sys.*` name is sensitive, so the lookup carries the read-sensitive
+        // bearer.
+        let uri = "/api/catalog/by-attribute?name=sys.tag.prod";
+        let (st, b) = call(&app, get_read_sensitive(uri)).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(b["count"], 1, "{b}");
         // An ordinary attribute is still writable through the same route.

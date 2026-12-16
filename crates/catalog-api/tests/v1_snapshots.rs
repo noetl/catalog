@@ -63,6 +63,7 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "v1-snapshot-token";
 const WRONG_TOKEN: &str = "not-the-v1-snapshot-token";
+const READ_SENSITIVE_TOKEN: &str = "v1-snapshot-read-sensitive-token";
 const UPDATE_ENV: &str = "UPDATE_V1_GOLDENS";
 
 /// JSON keys whose **numeric** value is volatile, and the placeholder that replaces it.
@@ -195,10 +196,34 @@ fn delete(uri: &str, body: Option<serde_json::Value>) -> Request<Body> {
     request("DELETE", uri, Auth::Valid, body)
 }
 
-fn app_over(dir: &Path, token: Option<&str>) -> axum::Router {
+/// PR 21 harness: a sensitive `by-attribute` lookup (`uses_credential.*`) needs the
+/// read-sensitive bearer, so the harness configures one and sends it on that request.
+fn get_read_sensitive(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {READ_SENSITIVE_TOKEN}"),
+        )
+        .body(Body::empty())
+        .expect("request")
+}
+
+/// PR 21 harness: API ingest reads only under the configured ingest roots, so the
+/// app that ingests is given the source directory as its root.
+fn app_over(dir: &Path, token: Option<&str>, ingest_root: Option<&Path>) -> axum::Router {
     let store =
         CatalogStore::open(&StoreConfig::new(dir).with_v2_writes(false)).expect("open store");
-    router(ApiState::with_token(store, token.map(str::to_string)))
+    let state = ApiState::with_token(store, token.map(str::to_string))
+        .with_read_sensitive_token(Some(READ_SENSITIVE_TOKEN.to_string()))
+        // PR 21 (owner decision): the v1 sensitive lookup needs the `"*"` grant.
+        .with_token_namespaces(
+            catalog_api::NamespaceGrants::parse(r#"{"read-sensitive":["*"]}"#).expect("grants"),
+        )
+        .with_ingest_roots(ingest_root)
+        .expect("ingest root");
+    router(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -390,9 +415,9 @@ async fn every_v1_route_matches_its_golden_response() {
     let tick_dir = tempfile::tempdir().expect("tick dir");
     let unset_dir = tempfile::tempdir().expect("unconfigured dir");
 
-    let app = app_over(store_dir.path(), Some(TOKEN));
-    let tick_app = app_over(tick_dir.path(), Some(TOKEN));
-    let unconfigured = app_over(unset_dir.path(), None);
+    let app = app_over(store_dir.path(), Some(TOKEN), Some(source_dir.path()));
+    let tick_app = app_over(tick_dir.path(), Some(TOKEN), None);
+    let unconfigured = app_over(unset_dir.path(), None, None);
     write_ingest_source(source_dir.path());
 
     let mut normalizer = Normalizer::default();
@@ -656,7 +681,7 @@ async fn every_v1_route_matches_its_golden_response() {
     r.record(
         "by_attribute_credential",
         &app,
-        get("/api/catalog/by-attribute?name=uses_credential.snap_secret"),
+        get_read_sensitive("/api/catalog/by-attribute?name=uses_credential.snap_secret"),
     )
     .await;
     r.record(

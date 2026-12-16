@@ -53,10 +53,21 @@ curl -fsS -X POST "$BASE/api/catalog/objects" \
   -d '{"resource_type":"playbook","path":"ci/probe"}' >/dev/null
 curl -fsS -X POST "$BASE/api/catalog/attributes" \
   -H 'content-type: application/json' -H "$AUTH" \
+  -d '{"path":"ci/probe","name":"labels.ci","value":{"type":"flag"}}' >/dev/null
+curl -fsS -X POST "$BASE/api/catalog/attributes" \
+  -H 'content-type: application/json' -H "$AUTH" \
   -d '{"path":"ci/probe","name":"uses_credential.ci","value":{"type":"flag"}}' >/dev/null
-GOT=$(curl -fsS "$BASE/api/catalog/by-attribute?name=uses_credential.ci")
+GOT=$(curl -fsS "$BASE/api/catalog/by-attribute?name=labels.ci")
 echo "reverse index: $GOT"
 echo "$GOT" | grep -q 'ci/probe'
+
+# PR 21: a sensitive reverse lookup (uses_credential.*) needs the read-sensitive
+# token, which this smoke does not configure: refused (503 unset, 403 otherwise),
+# and never answered.
+CODE=$(curl -s -o /dev/null -w '%{http_code}' \
+  "$BASE/api/catalog/by-attribute?name=uses_credential.ci")
+echo "unauthenticated sensitive lookup: $CODE"
+test "$CODE" = "403" || test "$CODE" = "503"
 
 # And an unauthenticated write must be refused.
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST \

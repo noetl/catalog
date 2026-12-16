@@ -19,17 +19,24 @@
 //! # Order of checks (every route)
 //!
 //! 1. **Auth**, in [`guard`] (a `route_layer`, before any extractor, the body
-//!    unread): the internal token ([`TOKEN_ENV`](crate::TOKEN_ENV): 503 unset, 403
-//!    missing / wrong), byte-identical to the v2 read guard's refusals and marked
-//!    [`AuthRefusal`] so no `Allow` header leaks. The **admin** token
+//!    unread), from the policy table ([`crate::policy::POLICY`]): the internal token
+//!    ([`TOKEN_ENV`](crate::TOKEN_ENV)) unset is 503 `unconfigured` on every route;
+//!    otherwise **publish, tag moves/removals, pointers and non-yank lifecycle**
+//!    accept the internal or (PR 21) the **publish** token
+//!    ([`PUBLISH_TOKEN_ENV`](crate::PUBLISH_TOKEN_ENV)); `/import` and
+//!    `/lineage/observed` take the internal token only. A refusal is the v2 read
+//!    guard's uniform 403 (or 503 `scope_unconfigured` when every accepted scope is
+//!    unset), marked [`AuthRefusal`] so no `Allow` header leaks. The **admin** token
 //!    ([`ADMIN_TOKEN_ENV`](crate::ADMIN_TOKEN_ENV)) is accepted **only** on
 //!    `/lifecycle`, and there a transition to `yanked` **requires** it: 503
-//!    `admin_unconfigured` when it is unset (or equals the internal token), 403 with
-//!    the uniform auth body for any other bearer — decided right after the body is
-//!    parsed, before any other check and any store work. Every other transition
-//!    requires the internal token (the admin token is refused, 403). `/import`
-//!    takes the internal token only (ADR-2 internal scope). Tokens are compared in
-//!    constant time.
+//!    `admin_unconfigured` when it is unconfigured, 403 with the uniform auth body for
+//!    any other bearer — decided right after the body is parsed, before any other
+//!    check and any store work. Every other transition requires the internal or the
+//!    publish token (the admin token is refused, 403). Then, for a **scoped** token,
+//!    the target path's namespace must be granted
+//!    ([`CATALOG_TOKEN_NAMESPACES`](crate::TOKEN_NAMESPACES_ENV)): 403
+//!    `namespace_forbidden`, checked right after the path is parsed by
+//!    `CatalogPath` and before any store work. Tokens are compared in constant time.
 //! 2. **The v2 gate** ([`catalog_store::V2_WRITES_ENV`], default off), in [`guard`]
 //!    after auth and before the body is read: **503 `v2_writes_disabled`**, nothing
 //!    appended. The store's own gate (a 400-class refusal) stays as the backstop.
@@ -91,9 +98,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{
-    DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Query, RawPathParams, Request, State,
-};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, RawPathParams};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -113,8 +119,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::idempotency::{self, Begin, EntryKey, StoredAnswer};
+use crate::policy::{self, INTERNAL, INTERNAL_OR_PUBLISH, LIFECYCLE_EDGE};
 use crate::v2::{self, AuthRefusal, V2Error, MAX_BODY_BYTES};
-use crate::{auth, b64, secret_scan, ApiState};
+use crate::{b64, secret_scan, ApiState};
+
+/// Who a request authenticated as (moved to [`crate::auth`] in PR 21; re-exported).
+pub use crate::auth::AuthClass;
 
 /// Every v2 write route as `(method, path)`. **This list is the v2 write surface**
 /// (the reads are [`crate::v2::ROUTES`]); a test checks it against [`routes`].
@@ -134,7 +144,8 @@ pub const LIFECYCLE_ROUTE: &str = "/api/catalog/v2/lifecycle";
 /// The optional idempotency header.
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
-/// The optional audit-actor header (§6). Default: `token:internal` / `token:admin`.
+/// The optional audit-actor header (§6). Default: `token:<scope>` (`token:internal`,
+/// `token:publish`, `token:admin`).
 pub const ACTOR_HEADER: &str = "x-noetl-actor";
 
 /// The v2 write routes, each behind [`guard`], the idempotency layer and the v2
@@ -257,20 +268,34 @@ impl WriteError {
     }
 }
 
+/// The uniform 403, byte-identical to the read guard's.
 fn forbidden() -> WriteError {
-    WriteError::new(
-        StatusCode::FORBIDDEN,
-        "forbidden",
-        "the catalog v2 API requires a valid internal API bearer token",
-    )
+    v2::forbidden().into()
+}
+
+/// 403 `namespace_forbidden` (PR 21): a scoped token outside its granted namespaces.
+fn namespace_forbidden() -> WriteError {
+    v2::namespace_forbidden().into()
+}
+
+/// **The namespace check of a scoped token** (ADR-5, PR 21), on a path already parsed
+/// by [`CatalogPath`] (the sole canonicalizer; `namespace()` is compared exactly). The
+/// internal token is unrestricted; a scoped token may touch only the namespaces
+/// `CATALOG_TOKEN_NAMESPACES` grants it (none without an entry).
+fn check_namespace(state: &ApiState, class: AuthClass, path: &CatalogPath) -> WriteResult<()> {
+    if state.namespaces.permits(class, path) {
+        Ok(())
+    } else {
+        Err(namespace_forbidden())
+    }
 }
 
 fn admin_unconfigured() -> WriteError {
     WriteError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "admin_unconfigured",
-        "this admin action is not configured: the admin token is unset on the server (or \
-         equals the internal token)",
+        "this admin action is not configured: the server has no usable admin token (it \
+         is unset, blank, or equal to another configured token)",
     )
 }
 
@@ -406,72 +431,21 @@ fn body_rejected(rejection: JsonRejection) -> WriteError {
 // auth, gate, idempotency
 // ---------------------------------------------------------------------------
 
-/// Who a request authenticated as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthClass {
-    /// The internal token ([`crate::TOKEN_ENV`]).
-    Internal,
-    /// The admin token ([`crate::ADMIN_TOKEN_ENV`]); accepted on `/lifecycle` only.
-    Admin,
+/// Authenticate in a handler: the defensive re-check of the scopes the route accepts
+/// (the guard already ran the same check from [`policy::POLICY`]). A refusal is
+/// exactly the guard's (503 `unconfigured` without the internal token, 503
+/// `scope_unconfigured` when every accepted scope is unset, else the uniform 403).
+/// **Never** consults `CATALOG_V2_READS_OPEN`: no write is ever open.
+fn classify(
+    state: &ApiState,
+    headers: &HeaderMap,
+    accepted: &[AuthClass],
+) -> Result<AuthClass, V2Error> {
+    policy::check_scopes(state, headers, accepted)
 }
 
-impl AuthClass {
-    fn label(self) -> &'static str {
-        match self {
-            AuthClass::Internal => "internal",
-            AuthClass::Admin => "admin",
-        }
-    }
-
-    /// The default audit actor (§6 `token:<scope>`).
-    fn default_actor(self) -> &'static str {
-        match self {
-            AuthClass::Internal => "token:internal",
-            AuthClass::Admin => "token:admin",
-        }
-    }
-}
-
-/// The bearer token of `headers`, when there is one.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    value.strip_prefix("Bearer ").map(str::trim)
-}
-
-/// Whether the bearer is the (configured) admin token. Constant-time compare.
-fn is_admin_bearer(state: &ApiState, headers: &HeaderMap) -> bool {
-    match (state.admin_token.as_deref(), bearer(headers)) {
-        (Some(admin), Some(given)) => {
-            auth::constant_time_eq(given.as_bytes(), admin.trim().as_bytes())
-        }
-        _ => false,
-    }
-}
-
-/// Authenticate. The internal token always; the admin token too when `admin_ok`
-/// (the `/lifecycle` route). A refusal is exactly the v2 read guard's (503 when the
-/// internal token is unconfigured, else 403), so the bytes match.
-fn classify(state: &ApiState, headers: &HeaderMap, admin_ok: bool) -> Result<AuthClass, V2Error> {
-    match v2::authorize(state, headers) {
-        Ok(()) => Ok(AuthClass::Internal),
-        Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => Err(e),
-        Err(e) => {
-            if admin_ok && is_admin_bearer(state, headers) {
-                Ok(AuthClass::Admin)
-            } else {
-                Err(e)
-            }
-        }
-    }
-}
-
-/// The matched route template of a request (set by the router before any
-/// `route_layer` runs).
 fn matched_route(req: &Request) -> String {
-    req.extensions()
-        .get::<MatchedPath>()
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_default()
+    policy::matched_route(req)
 }
 
 /// The concrete store, under the one single-writer mutex.
@@ -498,14 +472,26 @@ fn check_gate(state: &ApiState) -> WriteResult<()> {
 /// **The v2 write guard, before any extraction** (module docs, steps 1–3): auth
 /// (marked [`AuthRefusal`] when refused), then — for a served write method only —
 /// the gate and the raw-path check. Reads only the headers and the URI; the body is
-/// passed on unread. A method the path does not serve passes on to the router's 405
-/// after auth (no gate: nothing could be written).
-pub async fn guard(State(state): State<ApiState>, req: Request, next: Next) -> Response {
+/// passed on unread. A method the path does not serve is answered with axum's own
+/// 405 after auth ([`policy::method_not_served`]; never passed on, no gate).
+pub async fn guard(State(state): State<ApiState>, mut req: Request, next: Next) -> Response {
     let route = matched_route(&req);
-    if let Err(e) = classify(&state, req.headers(), route == LIFECYCLE_ROUTE) {
-        let mut res = e.into_response();
-        res.extensions_mut().insert(AuthRefusal);
-        return res;
+    match policy::v2_edge(&state, req.method(), &route, req.headers()) {
+        Err(e) => {
+            let mut res = e.into_response();
+            res.extensions_mut().insert(AuthRefusal);
+            return res;
+        }
+        // The class the idempotency layer keys on. A write is never open, so a
+        // passing write request always carries one.
+        Ok(Some(class)) => {
+            req.extensions_mut().insert(class);
+        }
+        Ok(None) => {}
+    }
+    if policy::lookup(req.method().as_str(), &route) == policy::Lookup::MethodNotServed {
+        // Never passed on: axum's own 405, answered here (`Allow` added by axum).
+        return policy::method_not_served();
     }
     if !is_write_route(req.method(), &route) {
         return next.run(req).await;
@@ -549,9 +535,11 @@ pub async fn idempotency_layer(
             .into_response()
         }
     };
-    let class = match classify(&state, req.headers(), route == LIFECYCLE_ROUTE) {
-        Ok(c) => c,
-        Err(e) => return e.into_response(),
+    // The class the guard resolved (PR 21): entries are keyed by it, so one scope's
+    // token can never replay another's answer. Absent only if the guard did not run,
+    // which fails closed.
+    let Some(class) = req.extensions().get::<AuthClass>().copied() else {
+        return forbidden().into_response();
     };
     let actor = req
         .headers()
@@ -949,10 +937,11 @@ pub async fn publish(
     headers: HeaderMap,
     body: Result<Json<PublishBody>, JsonRejection>,
 ) -> WriteResult<Response> {
-    let class = classify(&state, &headers, false)?;
+    let class = classify(&state, &headers, INTERNAL_OR_PUBLISH)?;
     let Json(req) = body.map_err(body_rejected)?;
     check_published_only(req.lifecycle.as_deref())?;
     let path = writable_path(&req.path)?;
+    check_namespace(&state, class, &path)?;
     // Managed first, so a managed type is refused as such even without a media type
     // (the playbook / tool defaults are never managed).
     let given_media = req.media_type.as_deref().unwrap_or_default();
@@ -1002,10 +991,7 @@ pub async fn import(
     headers: HeaderMap,
     body: Result<Json<ImportBody>, JsonRejection>,
 ) -> WriteResult<Response> {
-    let class = classify(&state, &headers, false)?;
-    if class != AuthClass::Internal {
-        return Err(forbidden());
-    }
+    let class = classify(&state, &headers, INTERNAL)?;
     let Json(req) = body.map_err(body_rejected)?;
     // Any presence of `archived_at`, `null` included.
     if req.archived_at.is_some() {
@@ -1136,8 +1122,9 @@ pub async fn move_tag(
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<MoveTagBody>, JsonRejection>,
 ) -> WriteResult<Json<TagView>> {
-    let class = classify(&state, &headers, false)?;
+    let class = classify(&state, &headers, INTERNAL_OR_PUBLISH)?;
     let path = path_param(path)?;
+    check_namespace(&state, class, &path)?;
     let Json(req) = body.map_err(body_rejected)?;
     let expected = expected_of_json(&req.expected)?;
     if req.revision == 0 {
@@ -1182,8 +1169,9 @@ pub async fn remove_tag(
     path: Result<Path<String>, PathRejection>,
     q: Result<Query<RemoveTagQuery>, QueryRejection>,
 ) -> WriteResult<Json<TagView>> {
-    let class = classify(&state, &headers, false)?;
+    let class = classify(&state, &headers, INTERNAL_OR_PUBLISH)?;
     let path = path_param(path)?;
+    check_namespace(&state, class, &path)?;
     let Query(q) = q.map_err(|_| {
         WriteError::bad_request(
             "invalid_query",
@@ -1236,13 +1224,14 @@ pub struct LifecycleView {
 
 /// `POST /api/catalog/v2/lifecycle` — one lifecycle transition, stamped `at` from
 /// the server clock. A transition to `yanked` is the one **admin** action (module
-/// docs); every other one takes the internal token.
+/// docs); every other one takes the internal or (PR 21) the publish token. A scoped
+/// token must be granted the path's namespace.
 pub async fn lifecycle(
     State(state): State<ApiState>,
     headers: HeaderMap,
     body: Result<Json<LifecycleBody>, JsonRejection>,
 ) -> WriteResult<Json<LifecycleView>> {
-    let class = classify(&state, &headers, true)?;
+    let class = classify(&state, &headers, LIFECYCLE_EDGE)?;
     let Json(req) = body.map_err(body_rejected)?;
     let to = req.to.trim();
     let state_name: &'static str = match to {
@@ -1264,16 +1253,17 @@ pub async fn lifecycle(
     };
     // Auth by action, before any other check and any store work.
     if state_name == "yanked" {
-        if state.admin_token.is_none() {
+        if !state.configured(AuthClass::Admin) {
             return Err(admin_unconfigured());
         }
         if class != AuthClass::Admin {
             return Err(forbidden());
         }
-    } else if class != AuthClass::Internal {
+    } else if !matches!(class, AuthClass::Internal | AuthClass::Publish) {
         return Err(forbidden());
     }
     let path = writable_path(&req.path)?;
+    check_namespace(&state, class, &path)?;
     if req.revision == 0 {
         return Err(invalid_revision());
     }
@@ -1365,9 +1355,11 @@ pub async fn register_pointer(
     headers: HeaderMap,
     body: Result<Json<PointerBody>, JsonRejection>,
 ) -> WriteResult<Response> {
-    let class = classify(&state, &headers, false)?;
+    let class = classify(&state, &headers, INTERNAL_OR_PUBLISH)?;
     let Json(req) = body.map_err(body_rejected)?;
+    // The pointer's one catalog path (its locator is a URI, not a catalog path).
     let path = writable_path(&req.path)?;
+    check_namespace(&state, class, &path)?;
     let pointer: DatasetPointer =
         serde_json::from_value(req.pointer).map_err(|_| invalid_pointer())?;
     let actor = actor_of(&headers, class)?;
@@ -1501,7 +1493,7 @@ pub async fn lineage_observed(
     headers: HeaderMap,
     body: Result<Json<LineageBody>, JsonRejection>,
 ) -> WriteResult<Json<LineageView>> {
-    let class = classify(&state, &headers, false)?;
+    let class = classify(&state, &headers, INTERNAL)?;
     let Json(req) = body.map_err(body_rejected)?;
     if req.items.is_empty() {
         return Err(WriteError::bad_request(
