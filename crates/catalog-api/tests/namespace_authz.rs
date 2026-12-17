@@ -647,11 +647,11 @@ async fn a_sensitive_search_is_confined_by_its_prefix() {
     assert_eq!(a.json()["count"], 2, "{}", a.text());
 }
 
-/// **Deferred (sign-off):** v1 has no namespace checks in PR 21, so the v1 sensitive
-/// lookup answers every namespace. **Owner decision:** until v1 namespace checks
-/// land, it therefore needs the read-sensitive token **and** that scope's `"*"`
-/// grant; a read-sensitive token with a narrower grant (or no entry) gets the uniform
-/// v1 403, exactly like a missing or wrong bearer.
+/// The v1 sensitive lookup **without `ns=`** answers every namespace, so it needs the
+/// read-sensitive token **and** that scope's `"*"` grant; a read-sensitive token with a
+/// narrower grant (or no entry) gets the uniform v1 403, exactly like a missing or
+/// wrong bearer. (PR 21's owner decision; PR 21b adds `ns=`, which lets a narrower
+/// grant read its own namespaces: tests/v1_namespaces.rs.)
 #[tokio::test]
 async fn v1_sensitive_lookups_need_the_every_namespace_grant() {
     let uri = "/api/catalog/by-attribute?name=uses_credential.pg_main";

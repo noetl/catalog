@@ -44,8 +44,14 @@
 //! | [`Rule::Scopes`] | exactly the listed scopes |
 //! | [`Rule::Lifecycle`] | yank: **admin** only; any other target: internal or publish |
 //!
-//! Reserved, **not routed** in PR 21 (deferred): `GET /api/catalog/v2/rdeps/{*path}`
-//! and `GET /api/catalog/v2/audit` will be read-sensitive ([`RESERVED_READ_SENSITIVE`]).
+//! PR 21b routes `GET /api/catalog/v2/rdeps/{*path}` and `GET /api/catalog/v2/audit/{*path}`
+//! as `Rule::Scopes(READ_SENSITIVE)` ([`crate::v2_sensitive`]): read-sensitive only,
+//! never the internal token, never opened by `CATALOG_V2_READS_OPEN`. A method they do
+//! not serve keeps the settled v2 rule ([`Lookup::MethodNotServed`] accepts the internal
+//! token only): the internal token gets axum's 405 with `Allow`, any other bearer the
+//! uniform 403 without it — so with the read-sensitive scope unconfigured, a `GET` is
+//! 503 `scope_unconfigured` while an unserved method is 403 (the public route list says
+//! as much; documented, owner sign-off).
 
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -96,12 +102,6 @@ pub const LIFECYCLE_EDGE: &[AuthClass] =
 /// What a sensitive read accepts: read-sensitive only (internal is **not** accepted).
 pub const READ_SENSITIVE: &[AuthClass] = &[AuthClass::ReadSensitive];
 
-/// Reserved read-sensitive routes, not routed in PR 21 (deferred).
-pub const RESERVED_READ_SENSITIVE: [(&str, &str); 2] = [
-    ("GET", "/api/catalog/v2/rdeps/{*path}"),
-    ("GET", "/api/catalog/v2/audit"),
-];
-
 const fn row(method: &'static str, route: &'static str, rule: Rule) -> RoutePolicy {
     RoutePolicy {
         method,
@@ -112,7 +112,7 @@ const fn row(method: &'static str, route: &'static str, rule: Rule) -> RoutePoli
 
 /// **The policy table: every route the catalog serves** (module docs). A test checks
 /// it against the router in both directions.
-pub const POLICY: [RoutePolicy; 37] = [
+pub const POLICY: [RoutePolicy; 39] = [
     // --- v1 ---
     row("GET", "/api/catalog/health", Rule::Open),
     row("POST", "/api/catalog/types", Rule::V1Write),
@@ -145,6 +145,17 @@ pub const POLICY: [RoutePolicy; 37] = [
     row("GET", "/api/catalog/v2/pointers", Rule::V2Read),
     row("GET", "/api/catalog/v2/lineage/{*path}", Rule::V2Read),
     row("GET", "/api/catalog/v2/search", Rule::V2Search),
+    // --- v2 sensitive reads (PR 21b) ---
+    row(
+        "GET",
+        "/api/catalog/v2/rdeps/{*path}",
+        Rule::Scopes(READ_SENSITIVE),
+    ),
+    row(
+        "GET",
+        "/api/catalog/v2/audit/{*path}",
+        Rule::Scopes(READ_SENSITIVE),
+    ),
     // --- v2 writes (PR 20a) ---
     row(
         "POST",
@@ -357,12 +368,15 @@ mod tests {
                 "{method} {route}"
             );
         }
-        for (method, route) in RESERVED_READ_SENSITIVE {
+        for route in [
+            "/api/catalog/v2/rdeps/{*path}",
+            "/api/catalog/v2/audit/{*path}",
+        ] {
             assert_eq!(
-                lookup(method, route),
-                Lookup::Unknown,
-                "{route} is not routed"
+                lookup("GET", route),
+                Lookup::Rule(Rule::Scopes(READ_SENSITIVE))
             );
+            assert_eq!(lookup("POST", route), Lookup::MethodNotServed);
         }
     }
 

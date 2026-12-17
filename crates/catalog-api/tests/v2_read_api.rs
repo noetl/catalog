@@ -1742,7 +1742,8 @@ async fn non_ascii_paths_are_reachable_percent_encoded() {
 #[tokio::test]
 async fn the_v2_surface_has_no_write_method() {
     let f = fixture();
-    assert_eq!(ROUTES.len(), 9);
+    // PR 21b: + the read-sensitive `rdeps` and `audit` (both GET).
+    assert_eq!(ROUTES.len(), 11);
     let digest = f.seeded.app_r1.to_string();
     for (method, path) in ROUTES {
         assert!(method == "GET" || method == "POST", "{method} {path}");
@@ -1778,10 +1779,9 @@ async fn the_v2_surface_has_no_write_method() {
     for (method, uri) in writes {
         assert!(is_declared_write(method, uri), "{method} {uri}");
     }
-    // rdeps and audit of §4.3, and PR 20b's bundle / key / trust writes, do not exist.
+    // PR 20b's bundle / key / trust writes do not exist. (PR 21b routed `rdeps` and
+    // `audit`: read-sensitive GETs, in `ROUTES`; tests/rdeps_audit.rs.)
     let absent = [
-        ("GET", "/api/catalog/v2/rdeps/ns/app"),
-        ("GET", "/api/catalog/v2/audit/ns/app"),
         ("POST", "/api/catalog/v2/publish/bundle"),
         ("POST", "/api/catalog/v2/keys"),
         ("POST", "/api/catalog/v2/trust"),
@@ -1857,6 +1857,15 @@ fn allowed_methods(template: &str) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// PR 21b: whether `(method, template)` is a read-sensitive-only route (`rdeps`,
+/// `audit`). This file's fixture configures no read-sensitive token, so such a route's
+/// own method is refused 503 `scope_unconfigured` for every bearer; the routes are
+/// covered with the scope configured in tests/rdeps_audit.rs.
+fn is_read_sensitive_route(method: &str, template: &str) -> bool {
+    use catalog_api::policy::{lookup, Lookup, Rule, READ_SENSITIVE};
+    lookup(method, template) == Lookup::Rule(Rule::Scopes(READ_SENSITIVE))
 }
 
 fn method_set(allow: &str) -> BTreeSet<String> {
@@ -1949,8 +1958,14 @@ async fn routes_const_is_exactly_what_the_router_serves() {
             // fallback included, so an unauthenticated wrong method is refused by
             // the guard too (403, the guard's JSON, never the 405), and never with
             // the `Allow` axum adds outside the app router (stripped by `router()`'s
-            // outer wrapper).
-            a.error(StatusCode::FORBIDDEN, "forbidden");
+            // outer wrapper). PR 21b: a read-sensitive route's own method with that
+            // scope unconfigured (this fixture) is 503 `scope_unconfigured`; any method
+            // it does not serve keeps the internal-token rule (403).
+            if other == method && is_read_sensitive_route(method, path) {
+                a.error(StatusCode::SERVICE_UNAVAILABLE, "scope_unconfigured");
+            } else {
+                a.error(StatusCode::FORBIDDEN, "forbidden");
+            }
             assert_eq!(allow_of(&a), None, "{what}");
             if other == method {
                 continue;
@@ -1976,11 +1991,22 @@ async fn routes_const_is_exactly_what_the_router_serves() {
             !served.bytes.is_empty(),
             "{what}: the handler was not reached"
         );
+        let sensitive = is_read_sensitive_route(method, path);
+        if sensitive {
+            // PR 21b: the internal token is not accepted; the scope is unconfigured
+            // here. tests/rdeps_audit.rs reaches these handlers with the scope set.
+            served.error(StatusCode::SERVICE_UNAVAILABLE, "scope_unconfigured");
+        }
 
         // Implicit HEAD. Without a token: the guard's 403 (body may be stripped),
         // never `Allow` (HEAD is a method a POST-only path does not serve).
         let h = call(&f.app, request("HEAD", &uri, Auth::Absent, None)).await;
-        assert_eq!(h.status, StatusCode::FORBIDDEN, "HEAD {uri} (no token)");
+        let refused = if sensitive {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(h.status, refused, "HEAD {uri} (no token)");
         assert_eq!(allow_of(&h), None, "HEAD {uri} (no token)");
         let h = call(&f.app, request("HEAD", &uri, Auth::Valid, None)).await;
         let hwhat = format!("HEAD {uri} (token): {} {}", h.status, h.text());
@@ -2015,8 +2041,8 @@ async fn routes_const_is_exactly_what_the_router_serves() {
         "/api/catalog/v2/import/x",
         "/api/catalog/v2/tags",
         "/api/catalog/v2/lifecycle/x",
-        "/api/catalog/v2/rdeps/ns/app",
-        "/api/catalog/v2/audit/ns/app",
+        "/api/catalog/v2/rdeps",
+        "/api/catalog/v2/audit",
         "/api/catalog/v2/resolve/ns/app",
         "/api/catalog/v2/pointers/x",
         "/api/catalog/v2/search/x",
@@ -2062,10 +2088,19 @@ async fn no_auth_refusal_carries_an_allow_header() {
         (&unconfigured, Auth::Absent, unset),
         (&unconfigured, Auth::Valid, unset),
     ];
-    for (_, path) in ROUTES {
+    for (route_method, path) in ROUTES {
         let uri = path.replace("{*path}", "ns/app");
         let uri = uri.replace("{digest}", &digest);
+        // PR 21b: with the read-sensitive scope unconfigured (this fixture), a
+        // read-sensitive route's GET/HEAD is 503 `scope_unconfigured` while an unserved
+        // method is 403 (the documented, settled method-not-served rule), so the
+        // one-body-for-every-method check does not apply there; tests/rdeps_audit.rs
+        // checks those routes, `Allow` included, with the scope configured and not.
+        let sensitive = is_read_sensitive_route(route_method, path);
         for (svc, auth, status) in cases {
+            if sensitive && status == refused {
+                continue;
+            }
             let mut first: Option<Vec<u8>> = None;
             for method in methods {
                 let has_body = !matches!(method, "GET" | "HEAD" | "OPTIONS");

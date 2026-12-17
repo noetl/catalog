@@ -13,13 +13,19 @@
 //! | GET | `/pointers?uri=` | `PointersAtUri` minus `uri` (metadata only, never echoed) |
 //! | GET | `/lineage/{*path}?rev=&direction=up\|down` | one hop of observed lineage |
 //! | GET | `/search?type=&attr=&tag=&q=` | AND of the filters, ≤ [`MAX_SEARCH_RESULTS`] |
+//! | GET | `/rdeps/{*path}?rev=&depth=&role=` | `ReverseDependencies` (PR 21b, read-sensitive) |
+//! | GET | `/audit/{*path}` | the path's history as §3.2 events (PR 21b, read-sensitive) |
 //!
 //! `search`'s `q` only narrows another filter; it is never a filter on its own.
+//! `rdeps` and `audit` are [`crate::v2_sensitive`]: the **read-sensitive token only**
+//! (the internal token is not accepted there, and `CATALOG_V2_READS_OPEN` does not
+//! open them), namespace-checked, behind the same [`guard`].
 //!
 //! # Auth (owner sign-off item; scoped since PR 21)
 //!
-//! **Every route requires the internal token by default** (503 when it is
-//! unconfigured, 403 when missing or wrong). PR 21 ([`crate::policy`]): with
+//! **Every plain PR 19 read requires the internal token by default** (503 when it is
+//! unconfigured, 403 when missing or wrong); `rdeps` and `audit` are read-sensitive
+//! **only** (the internal token is refused there; see above). PR 21 ([`crate::policy`]): with
 //! `CATALOG_V2_READS_OPEN=on` the plain reads need no token (the internal token unset
 //! is still 503 everywhere); `search` with a **sensitive** `attr=`
 //! ([`crate::policy::is_sensitive_attribute`]) needs the **read-sensitive** token
@@ -140,8 +146,8 @@
 //! has no complete enumeration of every path (a path published under an undeclared
 //! type is in no listing `q` could start from), so it could not promise `complete`.
 //!
-//! **Not here:** `rdeps`, `audit`, `as_of`, multi-hop lineage, and every write (those
-//! are [`crate::v2_write`]).
+//! **Not here:** `as_of`, multi-hop lineage, and every write (those are
+//! [`crate::v2_write`]). `rdeps` and `audit` (PR 21b) are [`crate::v2_sensitive`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::MutexGuard;
@@ -164,7 +170,7 @@ use catalog_store::{CatalogStore, DigestScan};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{bearer_class, AuthClass};
-use crate::{namespaces, policy, ApiState};
+use crate::{namespaces, policy, v2_sensitive, ApiState};
 
 /// Largest request body a v2 route reads (1 MiB); larger is 413.
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -196,7 +202,10 @@ pub const IMMUTABLE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable"
 /// Every v2 **read** route as `(method, path)`. **This list is the v2 read surface**,
 /// and it has no write: the two POSTs are reads whose input does not fit a query
 /// string. The v2 writes (PR 20a) are [`crate::v2_write::ROUTES`].
-pub const ROUTES: [(&str, &str); 9] = [
+///
+/// PR 21b added the two **read-sensitive** reads, `rdeps` and `audit`
+/// ([`crate::v2_sensitive`]): the read-sensitive token only (`policy::POLICY`).
+pub const ROUTES: [(&str, &str); 11] = [
     ("POST", "/api/catalog/v2/resolve"),
     ("POST", "/api/catalog/v2/resolve/batch"),
     ("GET", "/api/catalog/v2/versions/{*path}"),
@@ -206,6 +215,8 @@ pub const ROUTES: [(&str, &str); 9] = [
     ("GET", "/api/catalog/v2/pointers"),
     ("GET", "/api/catalog/v2/lineage/{*path}"),
     ("GET", "/api/catalog/v2/search"),
+    ("GET", "/api/catalog/v2/rdeps/{*path}"),
+    ("GET", "/api/catalog/v2/audit/{*path}"),
 ];
 
 /// The v2 routes, each behind the token, with the v2 body cap. Merged into
@@ -240,6 +251,8 @@ pub fn routes(state: &ApiState) -> Router<ApiState> {
         .route("/api/catalog/v2/pointers", get(pointers))
         .route("/api/catalog/v2/lineage/{*path}", get(lineage))
         .route("/api/catalog/v2/search", get(search))
+        .route("/api/catalog/v2/rdeps/{*path}", get(v2_sensitive::rdeps))
+        .route("/api/catalog/v2/audit/{*path}", get(v2_sensitive::audit))
         .route_layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(state.clone(), guard))
 }
@@ -445,7 +458,11 @@ pub fn redact_lifecycle(l: Lifecycle) -> Lifecycle {
     }
 }
 
-fn redact_constraint(c: Constraint) -> Constraint {
+/// A constraint as a v2 answer shows it: a `tag` constraint is stored as written (free
+/// text), so it goes through [`redact_free_text`]; every other constraint is parsed
+/// (a revision, a semver range, a digest, `any`) and shown as is. Shared by `deps`,
+/// `rdeps` and `audit` (PR 21b).
+pub fn redact_constraint(c: Constraint) -> Constraint {
     match c {
         Constraint::Tag(t) => Constraint::Tag(redact_free_text(t)),
         other => other,
@@ -522,7 +539,7 @@ impl V2Error {
         }
     }
 
-    fn bad_request(code: &'static str, message: &'static str) -> Self {
+    pub(crate) fn bad_request(code: &'static str, message: &'static str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
     }
 
@@ -554,7 +571,7 @@ impl V2Error {
     }
 }
 
-fn invalid_path() -> V2Error {
+pub(crate) fn invalid_path() -> V2Error {
     V2Error::bad_request("invalid_path", "the path is not a canonical catalog path")
 }
 
@@ -565,14 +582,14 @@ fn invalid_digest() -> V2Error {
     )
 }
 
-fn invalid_query() -> V2Error {
+pub(crate) fn invalid_query() -> V2Error {
     V2Error::bad_request(
         "invalid_query",
         "the query string has an unknown parameter or a malformed value",
     )
 }
 
-fn invalid_revision() -> V2Error {
+pub(crate) fn invalid_revision() -> V2Error {
     V2Error::bad_request(
         "invalid_revision",
         "`rev` must be a revision number of at least 1",
@@ -598,7 +615,7 @@ pub(crate) fn body_rejected(rejection: JsonRejection) -> V2Error {
 }
 
 /// A store error, by variant (never by message, and never echoing it).
-fn store_failure(e: CatalogError) -> V2Error {
+pub(crate) fn store_failure(e: CatalogError) -> V2Error {
     match e {
         CatalogError::InvalidIdentifier(_) => V2Error::bad_request(
             "invalid_request",
@@ -740,7 +757,7 @@ fn authorize_search(
 }
 
 /// The concrete store, under the one single-writer mutex (see `crate::ConcreteStore`).
-fn store(state: &ApiState) -> V2Result<MutexGuard<'_, CatalogStore>> {
+pub(crate) fn store(state: &ApiState) -> V2Result<MutexGuard<'_, CatalogStore>> {
     let Some(concrete) = state.concrete.as_ref() else {
         return Err(V2Error::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -752,7 +769,7 @@ fn store(state: &ApiState) -> V2Result<MutexGuard<'_, CatalogStore>> {
     concrete.lock().map_err(|_| V2Error::internal())
 }
 
-fn catalog_path(path: Result<Path<String>, PathRejection>) -> V2Result<CatalogPath> {
+pub(crate) fn catalog_path(path: Result<Path<String>, PathRejection>) -> V2Result<CatalogPath> {
     let Path(path) = path.map_err(|_| invalid_path())?;
     CatalogPath::parse(&path).map_err(|_| invalid_path())
 }

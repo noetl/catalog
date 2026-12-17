@@ -28,10 +28,12 @@
 //!
 //! * [`TOKEN_ENV`] (internal): every v1 write, ingest and tick (503 unset, 403
 //!   otherwise, mirroring `noetl/server`'s `/api/internal/*` guard byte for byte), and
-//!   every v2 route except the yank and a sensitive search;
+//!   every v2 route except the yank, a sensitive search, `rdeps` and `audit`;
 //! * [`READ_SENSITIVE_TOKEN_ENV`]: **only** sensitive reads — v1 `by-attribute` and v2
-//!   `search?attr=` for a sensitive name ([`policy::is_sensitive_attribute`]); the
-//!   internal token is not accepted there;
+//!   `search?attr=` for a sensitive name ([`policy::is_sensitive_attribute`]), and
+//!   (PR 21b, [`v2_sensitive`]) v2 `rdeps` and `audit`; the internal token is not
+//!   accepted there, and [`V2_READS_OPEN_ENV`] does not open them. A namespace-scoped
+//!   grant reads a sensitive v1 `by-attribute` only with `ns=<granted namespace>`;
 //! * [`PUBLISH_TOKEN_ENV`]: v2 publish, tag moves/removals, pointer registration and
 //!   non-yank lifecycle transitions (alongside the internal token);
 //! * [`ADMIN_TOKEN_ENV`]: the yank only.
@@ -85,6 +87,7 @@ pub mod namespaces;
 pub mod policy;
 pub mod secret_scan;
 pub mod v2;
+pub mod v2_sensitive;
 pub mod v2_write;
 
 pub use auth::AuthClass;
