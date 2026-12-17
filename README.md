@@ -116,7 +116,7 @@ GET  /api/catalog/objects?type=X         query by type
 GET  /api/catalog/objects/{*path}        latest + every version
 POST /api/catalog/attributes             set an attribute             (auth)
 GET  /api/catalog/attributes/{*path}
-GET  /api/catalog/by-attribute?name=N    query by attribute   (reverse)
+GET  /api/catalog/by-attribute?name=N[&ns=NS]   query by attribute (reverse)
 POST /api/catalog/relations              assert an edge               (auth)
 GET  /api/catalog/relations/{*path}      query by relation
 GET  /api/catalog/relations-to/{*path}   query by reverse relation
@@ -131,10 +131,12 @@ mismatched header. Reads are open — the catalog's inventory is the platform's 
 list, and it is the *mutation* that is privileged — **except** a sensitive
 `by-attribute` lookup (`uses_credential*`, `sys.*`, names holding `credential`,
 `secret` or a credential key), which needs `CATALOG_TOKEN_READ_SENSITIVE` (roadmap
-PR 21; 503 while unset, and the internal token is not accepted). Because v1 has no
-namespace checks yet, that v1 lookup answers every namespace, so it also requires the
-read-sensitive scope's `CATALOG_TOKEN_NAMESPACES` entry to be `["*"]`; with a narrower
-grant (or none) the read-sensitive token gets the same v1 403.
+PR 21; 503 while unset, and the internal token is not accepted). Unless the
+read-sensitive scope's `CATALOG_TOKEN_NAMESPACES` entry is `["*"]`, that lookup must
+also pass `ns=<granted namespace>` (exact, canonical; PR 21b), else the same v1 403. An
+`ns=` on any `by-attribute` lookup keeps only the paths in that namespace (`ns` twice is
+400, even on a non-sensitive lookup); without it a non-sensitive lookup is unchanged.
+("PR 21b" is the catalog-side follow-up to PR 21, not roadmap row 22.)
 
 **Scoped tokens (roadmap PR 21).** One policy table maps every route to the tokens it
 accepts, checked before any body is read; a route missing from it is refused.
@@ -142,8 +144,11 @@ accepts, checked before any body is read; a route missing from it is refused.
 publish, tags, pointers, non-yank lifecycle) and `CATALOG_TOKEN_ADMIN` (the yank only)
 are **unset by default and never fall back** to the internal token, which gains nothing
 new. `CATALOG_TOKEN_NAMESPACES` (JSON) limits each scoped token to its namespaces (none
-without an entry; the v1 sensitive lookup above is the deferred exception, gated on
-`"*"`). `POST /api/catalog/ingest` reads only under `CATALOG_INGEST_ROOTS` (unset: 503),
+without an entry; the v1 sensitive lookup above checks its `ns=`). The v2 impact
+graph `GET /api/catalog/v2/rdeps/{*path}?rev=&depth=&role=` and the path history
+`GET /api/catalog/v2/audit/{*path}` (PR 21b) take the read-sensitive token **only**
+(not the internal token, not opened by `CATALOG_V2_READS_OPEN`), within its namespaces.
+`POST /api/catalog/ingest` reads only under `CATALOG_INGEST_ROOTS` (unset: 503),
 never follows a symlink, never reads a hard link, and refuses a git repository whose
 metadata points elsewhere (alternates, symlinks, hard links or special files anywhere
 in `.git`, includes, partial clones; clone a local repository with `--no-hardlinks`).

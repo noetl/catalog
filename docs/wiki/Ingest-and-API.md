@@ -51,7 +51,7 @@ POST   /api/catalog/restore                undo an archive `{path, version}` (au
 POST   /api/catalog/attributes             set an attribute             (auth)
 GET    /api/catalog/attributes/{*path}     optional ?lang=
 DELETE /api/catalog/attributes/{*path}?name=N[&lang=L]   unset          (auth)
-GET    /api/catalog/by-attribute?name=N    reverse attribute lookup
+GET    /api/catalog/by-attribute?name=N[&ns=NS]   reverse attribute lookup
 POST   /api/catalog/relations              assert an edge               (auth)
 DELETE /api/catalog/relations              retract; same body as POST   (auth)
 GET    /api/catalog/relations/{*path}      outgoing edges
@@ -79,7 +79,7 @@ Notes that are easy to get wrong:
 * `POST /api/catalog/ingest` takes `{ "source": "dir:<path>" | "git:<repo>@<ref>", "subpath": "..." }`. The git form reads the **ref**, not the working tree. The response includes `scanned`, `registered`, `skipped`, and `accounts_for_every_file`. **Since PR 21 it reads only under `CATALOG_INGEST_ROOTS`** (unset: 503) and never follows a symlink; see [Ingest roots](#ingest-roots-pr-21).
 * **The reserved `sys.` namespace (roadmap PR 13, design §2.1).** `POST /api/catalog/attributes` and `DELETE /api/catalog/attributes/{*path}?name=…` refuse any attribute name starting with `sys.` with **400** (`invalid identifier: attribute "sys.…" is in the reserved `sys.` namespace …`), whatever `CATALOG_V2_WRITES` says, and store nothing. Those names are written only by typed store operations: tags (`sys.tag.<tag>`) by the tag operations (PR 13) and the URI index (`sys.at_uri.<hash>`) by `register_pointer` (PR 15). This tightens v1 behaviour (previously any name was accepted). The reads are unchanged: `GET /api/catalog/attributes/{*path}` and `GET /api/catalog/by-attribute?name=sys.tag.<tag>` still show tag rows.
 * `GET /api/catalog/constraints` is unauthenticated. Constraints are enforced on explicit `POST /api/catalog/attributes` writes, not on values extracted during registration (recording a rejected value is how anyone finds it).
-* `GET /api/catalog/by-attribute` is unauthenticated, like the other reads, **except for a sensitive name (PR 21)**: `uses_credential` / `uses_credential.*`, `sys.*`, or any `.`-component containing `credential` or `secret` or naming a credential key (`password`, `token`, `api_key`, …), compared trimmed and lowercased. Such a lookup needs `CATALOG_TOKEN_READ_SENSITIVE`: 503 while it is unset, 403 for any other header (the internal token included). The *question* ("which objects use this credential") is the sensitive part, even though each answer is a path.
+* `GET /api/catalog/by-attribute` is unauthenticated, like the other reads, **except for a sensitive name (PR 21)**: `uses_credential` / `uses_credential.*`, `sys.*`, or any `.`-component containing `credential` or `secret` or naming a credential key (`password`, `token`, `api_key`, …), compared trimmed and lowercased. Such a lookup needs `CATALOG_TOKEN_READ_SENSITIVE`: 503 while it is unset, 403 for any other header (the internal token included). The *question* ("which objects use this credential") is the sensitive part, even though each answer is a path. Unless the read-sensitive scope's namespace grant is `["*"]`, the lookup must also pass `ns=<granted namespace>` (PR 21b); an `ns=` on any lookup keeps only the paths in that namespace.
 
 ## v2 read API (roadmap PR 19)
 
@@ -108,7 +108,7 @@ GET  /api/catalog/v2/search?type=&attr=&tag=&q=   AND of ≥1 of type/attr/tag (
 * **lineage** is one hop. A `depth` other than 1 is 400. On a pointer, `up` = produced by and `down` = consumed by. On a playbook revision (`rev` required), `up` = inputs and `down` = outputs. A path of any other type gets the same 404 as a missing path.
 * **Digest lookups** (`blob`, a bare-digest `resolve`) see every live revision. The candidates are the digest index plus a read-time scan of the whole forward log, so a legacy or raw-registered revision with no index row is found. Its digest is the recorded one, or is computed from the body; a revision with neither is skipped. All blob checks run on that full set: an unindexed credential sharing the digest still makes it 404, and unindexed raw bytes that differ are still 409. Cost: each such request scans the whole forward log (O(live revisions)); a `resolve/batch` scans it once for all its bare digests. Nothing is cached or written, and the routes need the v2 read token.
 * **search** needs at least one of `type`, `attr` or `tag`. `q` (a path prefix) only narrows them: `q` alone is 400 `prefix_needs_filter`, because the store cannot list every path (a path can be published under a type declared nowhere), so a prefix-only answer could not be complete. The `type` and `attr` sets do not trust their secondary index alone (a crash can leave a path without its index row): each is the index plus a scan of the whole forward log (c1 for `type`, c3 for `attr`), and the forward rows decide, so `complete` is exact. `type` matches the type of a path's latest live revision, with archive state folded exactly as `versions` shows it (a registration's own `archived_at` counts, and a later registration resets an earlier archive). `tag` was already complete. Cost: a `type` or `attr` search scans that log on every request. Each item's `resource_type` is the lowercase type of the path's highest unarchived revision (`null` if it has none). search has no pagination. Past 500 matches it returns the first 500 by path with `complete:false, truncated_at:500`. A sensitive `attr=` (the same names as the v1 `by-attribute` rule) was 400 under PR 19; **since PR 21 it needs the read-sensitive token** (see below).
-* Not built yet: `rdeps`, `audit`, `as_of`, multi-hop lineage and pagination. The v2 writes are below (PR 20a). The full list of deviations from the design table is in design/unified-catalog.md §4.3 "PR 19 as built".
+* Not built yet: `as_of`, multi-hop lineage and pagination (`rdeps` and `audit` are PR 21b, below). The v2 writes are below (PR 20a). The full list of deviations from the design table is in design/unified-catalog.md §4.3 "PR 19 as built".
 
 ## v2 write API (roadmap PR 20a)
 
@@ -150,21 +150,37 @@ POST   /api/catalog/v2/lineage/observed   {items: [{execution_id, playbook:{path
 | Surface | Accepted |
 |---|---|
 | `health`, `metrics`, `constraints`, every other v1 `GET` | no token |
-| v1 `by-attribute` with a sensitive name | `CATALOG_TOKEN_READ_SENSITIVE` only, and only while its `CATALOG_TOKEN_NAMESPACES` entry is `["*"]` (until v1 namespace checks land) |
+| v1 `by-attribute` with a sensitive name | `CATALOG_TOKEN_READ_SENSITIVE` only; unless its `CATALOG_TOKEN_NAMESPACES` entry is `["*"]`, with `ns=<granted namespace>` (PR 21b) |
 | v1 writes, `tick`, `ingest` | `NOETL_INTERNAL_API_TOKEN` (503 unset, 403 missing/wrong; unchanged) |
 | the 9 v2 reads | `NOETL_INTERNAL_API_TOKEN`; no token when `CATALOG_V2_READS_OPEN=on` |
 | v2 `search` with a sensitive `attr=` | `CATALOG_TOKEN_READ_SENSITIVE` only (never opened by `CATALOG_V2_READS_OPEN`) |
 | v2 `publish`, `PUT`/`DELETE tags`, `POST pointers`, `lifecycle` (not a yank) | internal **or** `CATALOG_TOKEN_PUBLISH` |
 | v2 `lifecycle` with `to: yanked` | `CATALOG_TOKEN_ADMIN` only |
 | v2 `import`, `lineage/observed` | internal only |
-| `rdeps`, `audit` | not built (reserved as read-sensitive) |
+| v2 `rdeps`, `audit` (PR 21b) | `CATALOG_TOKEN_READ_SENSITIVE` only (not the internal token, never opened by `CATALOG_V2_READS_OPEN`) |
 
 * **The scoped tokens default unset and never fall back** to the internal token. A scoped token that is blank, equal to the internal token, or equal to another scoped token is treated as unset (a warning names the variable, never the value).
 * **Statuses.** Internal token unset: every v2 route is 503 `unconfigured` (settled). A v2 route whose accepted tokens are all unset: 503 `scope_unconfigured`. Otherwise a refusal is the uniform 403 `forbidden`. No refusal carries `Allow`. v1 answers keep their plain-text bytes.
 * **Namespaces (`CATALOG_TOKEN_NAMESPACES`).** JSON, e.g. `{"publish": ["muno", "travel"], "admin": ["*"], "read-sensitive": ["muno"]}`. Keys are only `read-sensitive`, `publish`, `admin`; values are arrays of canonical namespaces or exactly `["*"]`; `system` (any case), duplicates, unknown keys and non-canonical namespaces fail startup. **A scoped token with no entry touches no namespace.** The internal token is unrestricted. The check uses the namespace of the parsed canonical path, never a string prefix, so `MUNO/x`, `muno/../x`, `muno /x` and look-alike spellings never pass as `muno`. Outside its namespaces a scoped write is **403 `namespace_forbidden`** with nothing written. A sensitive `search` by the read-sensitive token must give `q=<granted namespace>[/…]` unless it holds `"*"`; that `q` is checked exactly as sent (decoded, never trimmed or normalised) and the search filters on that same string, so a non-canonical spelling (`muno/x/`, ` muno`, `muno `, `muno//x`, `./muno`, `MUNO`) is **403 `namespace_forbidden`** before any store access.
 * **v1 writes are refused before their body is read:** the internal-token check runs in the v1 router layer, with the same v1 plain-text answer as before, so an unauthenticated write with a malformed or oversized body gets the 403/503, not a body error. A method a path does not serve is the empty 405 with `Allow` (v2: only with the internal token), answered without reaching any handler.
-* **Not yet (deferred):** v1 namespace checks, cross-namespace dependency/lock checks, per-tenant store roots. Because a sensitive v1 lookup answers every namespace, it is refused (the v1 403) to a read-sensitive token whose grant is narrower than `["*"]`; the startup banner warns about that configuration.
+* **Not yet (deferred):** cross-namespace dependency/lock checks, per-tenant store roots, the v1 `system`-namespace refusal; the v1 `relations-to` and `attributes` reads are still open. (PR 21b added the v1 `ns=` check below.)
 * Non-UTF-8 values of `CATALOG_V2_READS_OPEN`, `CATALOG_TOKEN_NAMESPACES` or a scoped token fail startup (they are never read as unset).
+
+### Sensitive reads: `rdeps`, `audit`, v1 `ns=` (PR 21b)
+
+```
+GET /api/catalog/v2/rdeps/{*path}[?rev=N][&depth=1..32][&role=R]   reverse dependencies / impact
+GET /api/catalog/v2/audit/{*path}                                  the path's recorded history as events
+GET /api/catalog/by-attribute?name=N&ns=NS                         v1; ns narrows (required for a sensitive name without "*")
+```
+
+* **Auth.** `rdeps` (the whole route, any role) and `audit` take `CATALOG_TOKEN_READ_SENSITIVE` only. Internal token unset: 503 `unconfigured`; read-sensitive token unset: 503 `scope_unconfigured`; otherwise 403. A method these paths do not serve is 403 (the empty 405 with `Allow` only for the internal token), so while the read-sensitive token is unset an unauthenticated `GET` is 503 but a `POST` is 403.
+* **Namespaces.** The target's namespace must be granted to the read-sensitive scope before the store is read (403 `namespace_forbidden`). `rdeps` also refuses the whole answer with the same 403 if any returned node is outside the grant (this reveals that such a dependent exists); a `"*"` grant skips that check.
+* **rdeps.** `rev` ≥ 1, optional. `depth` defaults to 32; 0, a non-number or more than 32 is 400 (never clamped). `role` is one lowercase role (`child_playbook`, `wasm_plugin`, `mcp_server`, `agent_tool`, `bundle`, `dataset`, `credential`, `tool_kind`); blank, repeated or unknown is 400 `invalid_role`. The role filters only the edges into the target; the walk then follows every upstream edge. Any other parameter is 400. An unknown target is 404. Tag constraints that look credential-bearing are `<redacted>`.
+* **audit.** No parameters (any is 400). A path with no recorded op is 404. Answer `{path, count, complete, truncated_at, items}`, at most 500 items (no pagination). Items are `{event, stream, op_seq, revision, digest, resource_type, actor, at, details}`, ordered c1 (entities), c2 (relations), c3 (attributes), then `op_seq`; there is no single timeline across the three. `at` is set only where the store records a time (archive, lifecycle, extracted edges), else `null`. Attribute values, content, locators and URIs are never shown; credential-shaped actors, reasons, targets and names are `<redacted>`. Resolved lock edges, observed lineage and `sys.at_uri` rows are left out. Event names: design/unified-catalog.md §3.2.
+* **v1 `ns=`.** Compared exactly with the canonical namespace (no trimming or case folding). Without `ns`, a non-sensitive lookup is unchanged. **v1 change:** `ns` twice is now 400 on every `by-attribute` lookup, a non-sensitive one included (it used to be ignored).
+
+("PR 21b" is the catalog-side follow-up to PR 21; it is not roadmap row 22, the server shadow dual-write.)
 
 ### Ingest roots (PR 21)
 

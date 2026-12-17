@@ -340,7 +340,13 @@ fn expect(row: &RoutePolicy, who: Who, cfg: Config) -> Expect {
         Rule::V2Read | Rule::V2Search if p == Some(AuthClass::Internal) => Expect::Pass,
         Rule::Scopes(scopes) if in_scopes(scopes) => Expect::Pass,
         Rule::Lifecycle if in_scopes(LIFECYCLE_EDGE) => Expect::Pass,
-        // Every v2 rule accepts the internal token, which is configured here: 403.
+        // PR 21b: a read-sensitive-only route (`rdeps`, `audit`) with that scope
+        // unconfigured: every scope it accepts is unconfigured, so 503.
+        Rule::Scopes(scopes) if !cfg.scoped && !scopes.contains(&AuthClass::Internal) => {
+            Expect::V2(UNAVAILABLE, "scope_unconfigured")
+        }
+        // Every other v2 rule accepts a configured scope (the internal token, or
+        // read-sensitive with `cfg.scoped`): the uniform 403.
         _ => Expect::V2(FORBIDDEN, "forbidden"),
     }
 }
@@ -763,12 +769,14 @@ async fn the_table_matches_what_the_router_serves() {
             }
         }
     }
-    // The reserved read-sensitive routes are not routed in PR 21.
-    for (method, route) in policy::RESERVED_READ_SENSITIVE {
-        let uri = route.replace("{*path}", "ns/app");
-        let a = call(&f.app, request(method, &uri, Who::ReadSensitive, None)).await;
-        assert_eq!(a.status, StatusCode::NOT_FOUND, "{uri}");
-        assert!(a.bytes.is_empty(), "{uri}");
+    // PR 21b routed the two read-sensitive reads PR 21 reserved: the read-sensitive
+    // bearer reaches their handlers (`ns/app` exists; the grant is `"*"`).
+    for uri in [
+        "/api/catalog/v2/rdeps/ns/app",
+        "/api/catalog/v2/audit/ns/app",
+    ] {
+        let a = call(&f.app, request("GET", uri, Who::ReadSensitive, None)).await;
+        assert_eq!(a.status, StatusCode::OK, "{uri}: {}", a.text());
     }
 }
 

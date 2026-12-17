@@ -81,15 +81,28 @@ pub const V1_READ_SENSITIVE_FORBIDDEN: &str =
 /// unconfigured, **403** for any other header (missing, not `Bearer`, wrong, or
 /// another scope's token). Never echoes the header.
 ///
-/// ⚠ **Owner decision (PR 21): until v1 namespace checks land**, the v1 lookup is not
-/// confined to a namespace (it answers paths in every namespace), so it additionally
-/// requires the read-sensitive scope's [`crate::TOKEN_NAMESPACES_ENV`] entry to be
-/// exactly `["*"]`. A read-sensitive bearer with any narrower grant (or no entry) gets
-/// the same uniform v1 **403** ([`V1_READ_SENSITIVE_FORBIDDEN`]). The v2 sensitive
-/// search is confined per namespace and is unaffected.
+/// **Namespaces (PR 21b; replaces PR 21's temporary `"*"`-only rule).** `ns` is the
+/// request's optional `ns=` parameter, which confines the answer to one namespace:
+///
+/// * the read-sensitive grant ([`crate::TOKEN_NAMESPACES_ENV`]) is `"*"`: `ns` is
+///   optional; when present it must be a canonical namespace
+///   ([`crate::namespaces::is_canonical_namespace`]: exact, no trimming, no case
+///   folding);
+/// * any narrower grant: `ns` is **required** and must be, exactly, a canonical
+///   namespace the scope is granted;
+/// * no entry: refused.
+///
+/// Every refusal is the same uniform v1 **403** ([`V1_READ_SENSITIVE_FORBIDDEN`]),
+/// whether the bearer, a missing `ns`, a non-canonical `ns` (`muno/x`, a full-width
+/// or zero-width spelling, surrounding spaces) or an ungranted one — `MUNO` is
+/// canonical but a **different** namespace from `muno`, so under a `["muno"]` grant
+/// it is ungranted (and under `"*"` it matches only paths in `MUNO`); it names
+/// neither the namespace nor the grant. The handler then answers only paths
+/// whose canonical `namespace()` equals `ns`.
 pub fn require_read_sensitive(
     state: &ApiState,
     headers: &HeaderMap,
+    ns: Option<&str>,
 ) -> Result<(), (StatusCode, String)> {
     if !state.configured(AuthClass::ReadSensitive) {
         return Err((
@@ -98,8 +111,15 @@ pub fn require_read_sensitive(
         ));
     }
     let is_read_sensitive = bearer_class(state, headers) == Some(AuthClass::ReadSensitive);
-    let every_namespace = state.namespaces.has_every(AuthClass::ReadSensitive);
-    if !(is_read_sensitive && every_namespace) {
+    let grants = &state.namespaces;
+    let namespace_ok = match ns {
+        None => grants.has_every(AuthClass::ReadSensitive),
+        Some(ns) => {
+            crate::namespaces::is_canonical_namespace(ns)
+                && grants.allows(AuthClass::ReadSensitive, ns)
+        }
+    };
+    if !(is_read_sensitive && namespace_ok) {
         return Err((StatusCode::FORBIDDEN, V1_READ_SENSITIVE_FORBIDDEN.into()));
     }
     Ok(())

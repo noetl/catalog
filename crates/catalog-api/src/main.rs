@@ -53,16 +53,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    // The v1 sensitive lookup is not namespace-confined yet, so it needs the "*" grant
-    // (owner decision); say so when the read-sensitive token cannot use it.
+    // PR 21b: without the "*" grant, a v1 sensitive lookup must name a granted namespace
+    // with `ns=`; say so when the read-sensitive token is narrower.
     if state.configured(AuthClass::ReadSensitive)
         && !state.token_namespaces().has_every(AuthClass::ReadSensitive)
     {
         println!(
             "  ⚠ {} is not granted \"*\" in {} — v1 sensitive lookups \
              (GET /api/catalog/by-attribute for a credential, secret or sys.* name) \
-             return 403 for it; v2 sensitive searches are limited to its granted \
-             namespaces.",
+             need ns=<granted namespace>; v2 sensitive searches, rdeps and audit are \
+             limited to its granted namespaces.",
             AuthClass::ReadSensitive.env(),
             catalog_api::TOKEN_NAMESPACES_ENV
         );

@@ -615,6 +615,16 @@ pub async fn get_attributes(
 #[derive(Deserialize)]
 pub struct ByAttributeQuery {
     pub name: String,
+    /// PR 21b: confine the answer to the paths whose canonical `namespace()` is exactly
+    /// this (no trimming, no case folding). Optional; absent, the answer is unchanged.
+    #[serde(default)]
+    pub ns: Option<String>,
+}
+
+/// Whether a stored path is in namespace `ns`: its canonical `namespace()` equals `ns`
+/// exactly. A path that is not canonical is in no namespace.
+fn in_namespace(path: &str, ns: &str) -> bool {
+    catalog_model::CatalogPath::parse(path).is_ok_and(|p| p.namespace() == ns)
 }
 
 /// **Query by attribute — the reverse lookup.** Every object carrying attribute `name`.
@@ -639,21 +649,28 @@ pub struct ByAttribute {
 /// [`READ_SENSITIVE_TOKEN_ENV`](crate::READ_SENSITIVE_TOKEN_ENV)'s token — 503 when
 /// that scope is unconfigured, 403 for any other header, the internal token included
 /// ([`crate::auth::require_read_sensitive`], fixed v1 plain-text messages). Checked
-/// right after the query is parsed, before the store is touched. ⚠ Until v1 namespace
-/// checks land, the answer is not namespace-confined, so the read-sensitive scope must
-/// also hold the `"*"` grant in `CATALOG_TOKEN_NAMESPACES` (owner decision), else the
-/// same 403. Every other name is open, unchanged.
+/// right after the query is parsed, before the store is touched.
+///
+/// **`ns=` (PR 21b):** optional; when present, only paths whose canonical
+/// `namespace()` is exactly `ns` are answered (`count` is the filtered count). For a
+/// sensitive name, a read-sensitive scope with a narrower grant than `"*"` **must**
+/// name one of its granted namespaces in `ns` (else the same 403; a `"*"` grant may
+/// omit it). Every other name is open, and byte-identical to before when `ns` is
+/// absent.
 pub async fn by_attribute(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Query(q): Query<ByAttributeQuery>,
 ) -> ApiResult<Json<ByAttribute>> {
     if crate::policy::is_sensitive_attribute(&q.name) {
-        crate::auth::require_read_sensitive(&state, &headers)?;
+        crate::auth::require_read_sensitive(&state, &headers, q.ns.as_deref())?;
     }
-    let paths = lock(&state)?
+    let mut paths = lock(&state)?
         .resources_with_attribute(&q.name)
         .map_err(store_err)?;
+    if let Some(ns) = q.ns.as_deref() {
+        paths.retain(|p| in_namespace(p, ns));
+    }
     Ok(Json(ByAttribute {
         name: q.name,
         count: paths.len(),

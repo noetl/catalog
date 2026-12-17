@@ -74,6 +74,8 @@ use super::{
 };
 use crate::datasets::{edge_to_key, RelationOp, RelationOpKind};
 
+use catalog_model::DepRole;
+
 const DEPENDS_ON: &str = "depends_on";
 const INVOKES: &str = "invokes";
 
@@ -825,6 +827,16 @@ fn is_graph_op(op: &RelationOp) -> bool {
         RelationOpKind::Asserted(r) => kind_label(r).is_some(),
         RelationOpKind::Retracted { kind, .. } => kind == DEPENDS_ON || kind == INVOKES,
         RelationOpKind::ReverseEdge { .. } => false,
+    }
+}
+
+/// Whether `rel` passes [`CatalogStore::rdeps_with_root_role`]'s root-edge filter:
+/// always without a role; with one, only a `depends_on` edge declaring that role
+/// (an `invokes` edge carries no role).
+fn role_matches(role: Option<DepRole>, rel: &Relation) -> bool {
+    match role {
+        None => true,
+        Some(want) => rel.kind.dependency().is_some_and(|s| s.role == want),
     }
 }
 
@@ -1822,16 +1834,54 @@ impl CatalogStore {
         revision: Option<u32>,
         depth: Option<u32>,
     ) -> Result<ReverseDependencies> {
-        self.rdeps_capped(path, revision, depth, MAX_GRAPH_NODES)
+        self.rdeps_walk(path, revision, depth, None, MAX_GRAPH_NODES)
+    }
+
+    /// **Reverse dependencies with a root-edge role filter** (PR 21b; the v2
+    /// `rdeps?role=` read). Exactly [`Self::rdeps`] — same candidates, trust rules,
+    /// depth rules, node cap, cycles and ordering — except that, with `root_role`
+    /// set, only the **incoming edges adjacent to the root** are filtered: a
+    /// dependent of the root counts only through a `depends_on` edge whose
+    /// `DependencySpec.role` is `root_role` (an `invokes` edge carries no role, so it
+    /// never matches). Every node reached that way is then walked **upstream through
+    /// every edge**, whatever its role, so the answer is "everything impacted
+    /// because this target is used as `<role>`". The caps apply to this filtered
+    /// walk (never to an unfiltered answer pruned afterwards), so `truncated` /
+    /// `complete` describe exactly what is returned. `None` is [`Self::rdeps`].
+    ///
+    /// Read-only and additive: no op, index or cache other than the existing
+    /// [`EdgeScan`] is touched; [`Self::rdeps`] is unchanged.
+    pub fn rdeps_with_root_role(
+        &self,
+        path: &str,
+        revision: Option<u32>,
+        depth: Option<u32>,
+        root_role: Option<DepRole>,
+    ) -> Result<ReverseDependencies> {
+        self.rdeps_walk(path, revision, depth, root_role, MAX_GRAPH_NODES)
     }
 
     /// [`Self::rdeps`] with an explicit node cap. Private, like
     /// [`Self::closure_capped`].
+    #[cfg(test)]
     fn rdeps_capped(
         &self,
         path: &str,
         revision: Option<u32>,
         depth: Option<u32>,
+        max_nodes: usize,
+    ) -> Result<ReverseDependencies> {
+        self.rdeps_walk(path, revision, depth, None, max_nodes)
+    }
+
+    /// The one reverse walk behind [`Self::rdeps`] and
+    /// [`Self::rdeps_with_root_role`] (see both).
+    fn rdeps_walk(
+        &self,
+        path: &str,
+        revision: Option<u32>,
+        depth: Option<u32>,
+        root_role: Option<DepRole>,
         max_nodes: usize,
     ) -> Result<ReverseDependencies> {
         const WHAT: &str = "reverse dependencies";
@@ -1869,7 +1919,14 @@ impl CatalogStore {
             // edge (and the cycle it closes); only a new one truncates.
             let at_limit = depth >= limit;
             let to = GraphNodeId::new(target.clone(), rev);
+            // PR 21b: only the root is expanded at depth 0 (it is never re-queued: a
+            // node already in the answer is not enqueued again), so this filters
+            // exactly the root's incoming edges.
+            let at_root = depth == 0;
             for (from_path, from_rev, from_type, rel) in dependents {
+                if at_root && !role_matches(root_role, &rel) {
+                    continue;
+                }
                 // Asked without a revision, the root node stands for every revision
                 // of the root path: a dependent revision of the root path itself is
                 // the root (no second node), so `p@n → p` is the self-cycle `[p, p]`.
@@ -3001,5 +3058,89 @@ mod tests {
         for t in ["playbook", "locks", "lock ", ""] {
             assert!(!is_lock_type(t), "{t}");
         }
+    }
+
+    // --- PR 21b: the root-edge role filter ------------------------------------------
+
+    fn with_role(from: &str, to: &str, role: DepRole) -> Relation {
+        let mut r = declared(from, to, Constraint::Any);
+        let mut sp = spec(Constraint::Any);
+        sp.role = role;
+        r.kind = RelationKind::DependsOn(sp);
+        r
+    }
+
+    fn node_paths(r: &ReverseDependencies) -> Vec<String> {
+        r.nodes.iter().map(|n| n.path.clone()).collect()
+    }
+
+    fn cred_rdeps(
+        s: &CatalogStore,
+        rev: Option<u32>,
+        d: Option<u32>,
+        r: Option<DepRole>,
+    ) -> ReverseDependencies {
+        s.rdeps_with_root_role("ns/cred", rev, d, r).unwrap()
+    }
+
+    /// PR 21b: the role filter applies to the root's incoming edges only (an
+    /// `invokes` edge never matches), every upstream edge is then walked whatever
+    /// its role, no role is exactly `rdeps`, and the node cap applies to the
+    /// filtered walk.
+    #[test]
+    fn the_root_role_filter_applies_to_the_first_hop_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open(dir.path());
+        for p in ["ns/cred", "ns/a", "ns/b", "ns/top", "ns/inv", "ns/c2"] {
+            publish_v(&mut s, p, "1");
+        }
+        // ns/a and ns/c2 use ns/cred as a credential; ns/b as a child playbook;
+        // ns/inv invokes it. ns/top depends on ns/a as a child playbook (upstream).
+        for rel in [
+            with_role("ns/a", "ns/cred", DepRole::Credential),
+            with_role("ns/c2", "ns/cred", DepRole::Credential),
+            with_role("ns/b", "ns/cred", DepRole::ChildPlaybook),
+            with_role("ns/top", "ns/a", DepRole::ChildPlaybook),
+        ] {
+            s.assert_relation(rel).unwrap();
+        }
+        s.assert_relation(Relation::new(
+            EntityRef::pinned("playbook", "ns/inv", 1),
+            EntityRef::latest("playbook", "ns/cred"),
+            RelationKind::Invokes,
+            Provenance::Declared,
+        ))
+        .unwrap();
+        let all = s.rdeps("ns/cred", None, None).unwrap();
+        assert_eq!(all.count, 6, "{all:?}");
+        assert_eq!(cred_rdeps(&s, None, None, None), all);
+        for rev in [None, Some(1)] {
+            let cred = cred_rdeps(&s, rev, None, Some(DepRole::Credential));
+            assert_eq!(
+                node_paths(&cred),
+                vec!["ns/cred", "ns/a", "ns/c2", "ns/top"],
+                "{rev:?}"
+            );
+            assert!(cred.complete && !cred.truncated, "{cred:?}");
+            assert_eq!(cred.edge_count, 3, "{cred:?}");
+            let top = cred.edges.iter().find(|e| e.from.path == "ns/top");
+            let role = top.and_then(|e| e.role);
+            assert_eq!(role, Some(DepRole::ChildPlaybook), "upstream kept");
+        }
+        let child = cred_rdeps(&s, None, None, Some(DepRole::ChildPlaybook));
+        assert_eq!(node_paths(&child), vec!["ns/cred", "ns/b"]);
+        let none = cred_rdeps(&s, None, None, Some(DepRole::Dataset));
+        assert_eq!((none.count, none.edge_count), (1, 0));
+        assert!(none.complete);
+        // The cap applies to the filtered walk: 2 nodes of the filtered 4.
+        let capped = s
+            .rdeps_walk("ns/cred", None, None, Some(DepRole::Credential), 2)
+            .unwrap();
+        assert_eq!(capped.count, 2, "{capped:?}");
+        assert!(capped.truncated && !capped.complete);
+        // The depth limit too: depth 1 leaves ns/top out.
+        let shallow = cred_rdeps(&s, None, Some(1), Some(DepRole::Credential));
+        assert_eq!(node_paths(&shallow), vec!["ns/cred", "ns/a", "ns/c2"]);
+        assert!(shallow.truncated);
     }
 }

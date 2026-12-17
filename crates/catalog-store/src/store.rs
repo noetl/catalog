@@ -255,6 +255,10 @@ mod pointers;
 // type/attribute sets). A child module so it can use `StoreCandidates`.
 mod reads;
 pub use reads::{DigestScan, RefResolution};
+// PR 21b: the history of one path (three exact indexed reads of c1, c2 and c3, forward
+// rows only) behind the v2 `audit` route. A child module for the same reason.
+mod history;
+pub use history::PathHistory;
 // PR 20a: the generic (API-facing) v2 writes — publish/import with the `system`
 // namespace and managed types refused and the import conflicts typed, and the
 // all-or-nothing observed-lineage batch. A child module for the same reason.
